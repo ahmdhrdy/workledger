@@ -654,7 +654,8 @@ def test_camera_zones_api_validates_roles_assignments_and_persists(fresh):
 def test_locked_identity_and_event_state_survive_unknown_then_one_conflicting_match():
     tracker = Tracker()
     person = {"box": [10, 10, 100, 200], "employee_id": "one", "method": "face", "score": 0.9}
-    track = tracker.update([person], 1)[0]
+    tracker.update([person], 0.9)
+    track = tracker.update([dict(person)], 1)[0]
     track.emitted = True
     tracker.update([{**person, "employee_id": None, "method": "unknown"}], 1.1)
     next_track = tracker.update([{**person, "employee_id": "two"}], 1.2)[0]

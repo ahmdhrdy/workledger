@@ -2,6 +2,9 @@
 
 from collections import deque
 
+STATE_IDENTIFYING = "IDENTIFYING"
+STATE_LOCKED = "LOCKED"
+
 
 class TrackIdentityManager:
     def __init__(self, confirmations=3, vote_seconds=8, switch_score=0.65, switch_margin=0.15):
@@ -69,19 +72,17 @@ class TrackIdentityManager:
             # Failed comparison/quality gates do not downgrade a locked identity.
             track.employee_id = track.display_employee_id = track.locked_employee_id
             track.display_until = float("inf")
-            track.identity_state = "LOCKED"
+            track.identity_state = STATE_LOCKED
             return
         if valid:
             votes = [who for _, who in track.identity_votes]
-            # Preview identity is immediate. Attendance independently requires
-            # multiple fresh qualifying observations in portal_ready/runtime.
-            if votes[-1] == identity:
+            # Two matching votes among the latest three acquire identity.
+            # Attendance independently requires three fresh qualifying samples.
+            if votes[-3:].count(identity) >= 2:
                 track.is_locked = True
                 track.locked_employee_id = track.employee_id = track.display_employee_id = identity
-                track.identity_state = "LOCKED"
+                track.identity_state = STATE_LOCKED
                 track.display_score, track.verified_at = person["score"], at
                 track.display_until = float("inf")
                 return
-        track.identity_state = (
-            "CANDIDATE" if any(who for _, who in track.identity_votes) else "UNIDENTIFIED"
-        )
+        track.identity_state = STATE_IDENTIFYING

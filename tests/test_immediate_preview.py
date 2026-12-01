@@ -15,12 +15,13 @@ from workledger.vision.tracking import Tracker, portal_ready
 
 
 @pytest.mark.parametrize("pose", [0.9, 0.3])
-def test_first_qualifying_front_or_side_match_has_immediate_sticky_display(pose):
+def test_two_matches_lock_front_or_side_but_attendance_needs_three(pose):
     tracker = Tracker(confirmations=3)
     first = step(tracker, [observation(yaw_ratio=pose)], 1)[0]
-    assert first.is_locked and first.display_employee_id == "one" and first.hits == 1
+    assert not first.is_locked and first.hits == 1
     assert not portal_ready(first, {}, (480, 640), 1, 3)
     second = step(tracker, [observation(yaw_ratio=pose)], 1.1)[0]
+    assert second.is_locked and second.display_employee_id == "one"
     assert not portal_ready(second, {}, (480, 640), 1.1, 3)
     third = step(tracker, [observation(yaw_ratio=pose)], 1.2)[0]
     assert portal_ready(third, {}, (480, 640), 1.2, 3)
@@ -107,12 +108,13 @@ def test_same_frame_detection_then_match_updates_label_without_next_frame():
     person.update(employee_id="one", method="face", score=0.6)
     match = detection_overlay(source, [person], tracker, {"one": "Employee"}, "matched")
     result = preview.render(source, match)
-    assert result["labels"][0]["name"] == "Employee" and result["labels"][0]["locked"]
+    assert result["labels"][0]["name"] == "Checking" and not result["labels"][0]["locked"]
     assert match["at"] == raw["at"] and match["revision"] > raw["revision"]
 
 
 def test_low_score_progress_keeps_existing_locked_employee_name():
     tracker = Tracker()
+    step(tracker, [observation()], 0.9)
     known = step(tracker, [observation()], 1)[0]
     source = frame(np.zeros((480, 640, 3), np.uint8), 1.1)
     source["shape"] = (480, 640, 3)
@@ -139,6 +141,8 @@ def test_same_frame_match_metadata_does_not_replay_video_again():
 
     preview._seed = no_replay
     person.update(employee_id="one", method="face", score=0.6)
+    tracker.update([dict(person)], source["at"] - 0.2)
+    tracker.update([dict(person)], source["at"] - 0.1)
     result = preview.render(
         source, detection_overlay(source, [person], tracker, {"one": "Employee"}, "matched")
     )
@@ -158,4 +162,7 @@ def test_unidentified_face_is_not_delayed_by_failed_match_retry_timer():
     vector[0] = 1
     next_frame = model.analyze(image, [], tracker=tracker, at=1.1, matcher=matcher)
     track = tracker.update(next_frame, 1.1)[0]
-    assert len(calls) == 2 and track.is_locked and track.display_employee_id == "one"
+    assert len(calls) == 2 and not track.is_locked
+    people = model.analyze(image, [], tracker=tracker, at=1.2, matcher=matcher)
+    track = tracker.update(people, 1.2)[0]
+    assert len(calls) == 3 and track.is_locked and track.display_employee_id == "one"

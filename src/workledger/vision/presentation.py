@@ -11,7 +11,7 @@ def detection_overlay(frame, people, tracker, names, stage):
     persons = []
     used = set()
     for index, person in enumerate(people):
-        face = person.get("face_box")
+        face = person.get("face_box") if person.get("face_confirmed", True) else None
         track = tracker.tracks.get(person.get("_track_id"))
         if track is None:
             candidates = sorted(
@@ -35,28 +35,6 @@ def detection_overlay(frame, people, tracker, names, stage):
         used.add(identifier)
         # A locked identity wins over a transient weak/different comparison.
         employee = track.display_employee_id if track and track.association_reliable else None
-        if (
-            employee is None
-            and person.get("method") == "face"
-            and not person.get("identity_conflict")
-            and not person.get("_association_ambiguous")
-            and person.get("_association_reliable", True)
-        ):
-            candidate = person.get("employee_id")
-            other_owner = any(
-                t.id != identifier
-                and t.is_locked
-                and t.locked_employee_id == candidate
-                and 0 <= frame["at"] - t.seen < 3
-                for t in tracker.tracks.values()
-            )
-            duplicate_claim = any(
-                other is not person
-                and other.get("method") == "face"
-                and other.get("employee_id") == candidate
-                for other in people
-            )
-            employee = None if other_owner or duplicate_claim else candidate
         score = (
             track.display_score
             if track and employee == track.display_employee_id

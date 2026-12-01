@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     masked_augmentation: bool = False
     reid_threshold: float = 0.82
     reid_margin: float = 0.08
-    face_min_pixels: int = Field(default=32, ge=32, le=256)
+    face_min_pixels: int = Field(default=4, ge=4, le=256)
     confirmation_frames: int = 3
     track_lost_seconds: float = Field(default=5.0, ge=1, le=10)
     recovery_seconds: float = Field(default=8.0, ge=5, le=15)

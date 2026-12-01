@@ -7,9 +7,11 @@ import cv2
 import numpy as np
 
 from .downloads import PERSON_ONNX, REID, missing
+from .face_confirmation import FaceConfirmation
 from .face_engine import FaceEngine
 from .person_detector import PersonDetector
 from .pose_matcher import PoseAdaptiveMatcher
+from .providers import session_report
 
 
 def normalized(vector):
@@ -65,6 +67,11 @@ class Inference:
             root / PERSON_ONNX, settings.inference_threads, settings.person_detection_threshold
         )
         self.reid_model = core.compile_model(str(root / (REID + ".xml")), "CPU", options)
+        self.provider_info = {
+            "adaface": session_report(self.engine.rec_session),
+            "retinaface": session_report(self.engine.detector.model),
+            "yolox": session_report(self.person_detector.session),
+        }
         self.timings = {}
 
     @staticmethod
@@ -178,15 +185,29 @@ class Inference:
         matcher=None,
         association_hints=None,
         on_progress=None,
+        native_frame=None,
     ):
         with self.lock:
             began = time.perf_counter()
             people = self._people(frame)
             body_done = time.perf_counter()
-            detected = self.engine.detect_faces(frame)
+            source = native_frame if native_frame is not None else frame
+            detected_native = self.engine.detect_faces(source)
+            if counts is not None:
+                counts["poor_pose"] += getattr(self.engine, "geometry_rejections", 0)
+            scale = np.array([frame.shape[1] / source.shape[1], frame.shape[0] / source.shape[0]])
+            detected = [
+                (box * np.tile(scale, 2), confidence, kps * scale)
+                for box, confidence, kps in detected_native
+            ]
+            # Separate per-camera detector history, shared model/session remains serialized.
+            owner = tracker if tracker is not None else self
+            if not hasattr(owner, "face_confirmation"):
+                owner.face_confirmation = FaceConfirmation()
+            confirmed = owner.face_confirmation.update([box for box, _, _ in detected], at)
             if not detected and counts is not None:
                 counts["no_face"] += 1
-            for box, confidence, kps in detected:
+            for face_index, (box, confidence, kps) in enumerate(detected):
                 cx, cy = (box[:2] + box[2:]) / 2
                 candidates = [
                     person
@@ -231,10 +252,17 @@ class Inference:
                         "face_vector": None,
                     }
                     people.append(person)
-                person.update(face_box=box.tolist(), face_kps=kps, detection_score=confidence)
+                person.update(
+                    face_box=box.tolist(),
+                    face_kps=kps,
+                    detection_score=confidence,
+                    face_confirmed=confirmed[face_index],
+                    native_face_box=detected_native[face_index][0],
+                    native_face_kps=detected_native[face_index][2],
+                )
             if on_progress is not None:
-                # Publish all detected face boxes before association can request
-                # body features, or quality gates/embedding work can block them.
+                # Publish candidate metadata early; presentation hides rectangles
+                # until three real detector observations have confirmed geometry.
                 on_progress(people, "detected")
             if tracker is not None:
                 tracker.associate(
@@ -274,7 +302,10 @@ class Inference:
                     and track.is_locked
                     and track.hits >= self.settings.confirmation_frames
                     and track.locked_employee_id in matcher.employee_ids
-                    and at - track.verified_at < interval
+                    and (
+                        role not in {"entry", "exit"}
+                        or at - track.attendance_verified_at < interval
+                    )
                     and not track.needs_reverification
                     and not person.get("_recovered")
                     and not person.get("_association_ambiguous")
@@ -291,9 +322,9 @@ class Inference:
                     continue
                 try:
                     aligned, quality = self.engine.preprocess_and_align(
-                        frame,
-                        person["face_box"],
-                        person["face_kps"],
+                        source,
+                        person["native_face_box"],
+                        person["native_face_kps"],
                         self.settings.face_min_pixels,
                     )
                 except ValueError as error:
@@ -425,5 +456,9 @@ class Inference:
                 "face_pipeline_ms": round((face_done - body_done) * 1000, 1),
                 "embeddings_computed": embedded,
                 "embeddings_skipped": skipped,
+                "alignment_source_width": source.shape[1],
+                "alignment_source_height": source.shape[0],
+                "native_alignment": int(native_frame is not None),
+                "confirmed_face_detections": sum(confirmed),
             }
             return people

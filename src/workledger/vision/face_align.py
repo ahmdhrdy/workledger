@@ -82,3 +82,25 @@ def landmark_geometry(landmark, box):
         "nose_offset": float(local[2, 0]),
         "eye_distance": eye_distance,
     }
+
+
+def detection_geometry(landmark, box):
+    """Reject impossible face proposals before preview; preserve roll/side-view support."""
+    result = landmark_geometry(landmark, box)
+    points = np.asarray(landmark, np.float64)
+    bounds = np.asarray(box, np.float64)
+    width, height = bounds[2:] - bounds[:2]
+    eye = points[1] - points[0]
+    distance = result["eye_distance"]
+    down = np.array([-eye[1], eye[0]]) / distance
+    y = (points - (points[0] + points[1]) / 2) @ down / distance
+    mouth = np.linalg.norm(points[4] - points[3]) / distance
+    if (
+        not 0.65 <= width / height <= 1.45
+        or not 0.08 <= distance / width <= 0.9
+        or not 0.12 <= mouth <= 1.8
+        or y[2] <= 0.05
+        or min(y[3], y[4]) <= y[2] + 0.05
+    ):
+        raise ValueError("Face landmarks unreliable: eye/nose/mouth ordering or proportions")
+    return result

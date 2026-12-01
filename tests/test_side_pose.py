@@ -98,7 +98,12 @@ def test_acceptable_side_view_reverifies_existing_identity():
     # Detector observations continued while embeddings were cached/quality-gated.
     track.seen = 7
     people = model.analyze(
-        np.zeros((120, 120, 3), np.uint8), [], tracker=tracker, at=7.1, matcher=matcher
+        np.zeros((120, 120, 3), np.uint8),
+        [],
+        tracker=tracker,
+        at=7.1,
+        matcher=matcher,
+        role="entry",
     )
     refreshed = tracker.update(people, 7.1)[0]
     assert refreshed.is_locked and refreshed.verified_at == 7.1 and len(calls) >= 4

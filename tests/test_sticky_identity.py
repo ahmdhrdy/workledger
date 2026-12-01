@@ -200,10 +200,12 @@ def test_global_assignment_matches_brute_force_optimum():
         assert abs(actual - expected) < 1e-9
 
 
-def test_first_valid_match_stays_locked_through_subsequent_failures():
+def test_two_valid_matches_stay_locked_through_subsequent_failures():
     tracker = Tracker()
+    first = step(tracker, [observation()], 0.9)[0]
+    assert not first.is_locked
     first = step(tracker, [observation()], 1)[0]
-    assert first.is_locked and first.employee_id == "one" and first.hits == 1
+    assert first.is_locked and first.employee_id == "one" and first.hits == 2
     for at in (1.1, 1.2, 1.3, 1.4, 1.5):
         track = step(tracker, [observation(None, face_vector=np.ones(512))], at)[0]
         assert track.is_locked and track.employee_id == "one"
@@ -258,6 +260,7 @@ def test_appearance_resolves_crowded_motion_assignment():
 
 def test_candidate_evidence_for_other_employee_cannot_authorize_attendance():
     tracker = Tracker()
+    step(tracker, [observation("one")], 0.9)
     step(tracker, [observation("one")], 1)
     for at in (1.2, 1.4, 1.6):
         track = step(

@@ -192,7 +192,13 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                 "YOLOX-Nano person detector",
                 "OpenVINO body re-identification",
             ],
-            "device": "CPU",
+            "providers": getattr(runtime.model, "provider_info", {}),
+            "device": "CoreML / CPU fallback"
+            if any(
+                "CoreMLExecutionProvider" in info["registered"]
+                for info in getattr(runtime.model, "provider_info", {}).values()
+            )
+            else "CPU",
             "inference_threads": settings.inference_threads,
             "inference_fps_limit": settings.inference_fps,
             "portal_fps_limit": settings.portal_inference_fps,

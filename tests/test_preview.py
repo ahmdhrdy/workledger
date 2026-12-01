@@ -151,14 +151,14 @@ def test_scheduler_confirms_before_caching_and_throttles_only_failed_matches():
     assert len(calls) == 3 and track.method == "face_cached"
     vector[:] = 0
     vector[1] = 1
-    people = model.analyze(image, [], tracker=tracker, at=2.5, matcher=matcher)
+    people = model.analyze(image, [], tracker=tracker, at=2.5, matcher=matcher, role="entry")
     tracker.update(people, 2.5)
     assert len(calls) == 4 and people[0]["employee_id"] is None
     assert track.is_locked and track.employee_id == "employee"
-    people = model.analyze(image, [], tracker=tracker, at=2.7, matcher=matcher)
+    people = model.analyze(image, [], tracker=tracker, at=2.7, matcher=matcher, role="entry")
     tracker.update(people, 2.7)
     assert len(calls) == 4 and people[0]["employee_id"] is None
-    model.analyze(image, [], tracker=tracker, at=3.6, matcher=matcher)
+    model.analyze(image, [], tracker=tracker, at=3.6, matcher=matcher, role="entry")
     assert len(calls) == 5
 
 

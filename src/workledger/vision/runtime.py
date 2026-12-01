@@ -16,7 +16,7 @@ from workledger.models import Camera, Employee, Site, SourceEvent
 
 from .appearance import DailyGallery, clothing_colors, day_window
 from .background import BackgroundIO
-from .capture import Decoder
+from .capture import Decoder, preview_image
 from .door_service import DoorZoneService
 from .downloads import missing
 from .face_engine import MODEL_REVISION, model_identity
@@ -172,7 +172,7 @@ class VisionRuntime:
             self.model_state = "loading"
             try:
                 self.model = Inference(self.settings)
-                self.model_state, self.model_message = "ready", "CPU models loaded"
+                self.model_state, self.model_message = "ready", "Local inference models loaded"
             except Exception:
                 self.model_state, self.model_message = (
                     "error",
@@ -270,7 +270,8 @@ class VisionRuntime:
                         source_height=message.get("source_height"),
                         source_fps=message.get("source_fps"),
                     )
-                    self.frames[identifier] = {"jpeg": message["jpeg"], "at": message["at"]}
+                    if message["at"] >= self.frames.get(identifier, {}).get("at", -1):
+                        self.frames[identifier] = {"jpeg": message["jpeg"], "at": message["at"]}
             return self.frames.get(identifier)
 
     def state(self, identifier):
@@ -550,7 +551,24 @@ class VisionRuntime:
                         self.last_inference[identifier] = time.monotonic()
                     self.processed[identifier] = frame["at"]
                     began = time.perf_counter()
-                    image = cv2.imdecode(np.frombuffer(frame["jpeg"], np.uint8), cv2.IMREAD_COLOR)
+                    native_frame = None
+                    if full_refresh and hasattr(decoder, "native_frame"):
+                        packet = decoder.native_frame()
+                        if packet and packet["at"] >= frame["at"]:
+                            native_frame = packet["native"]
+                            image = preview_image(native_frame)
+                            okay, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                            if not okay:
+                                continue
+                            frame = {"at": packet["at"], "jpeg": jpeg.tobytes()}
+                            with self.lock:
+                                if frame["at"] >= self.frames.get(identifier, {}).get("at", -1):
+                                    self.frames[identifier] = frame
+                            self.processed[identifier] = frame["at"]
+                    if native_frame is None:
+                        image = cv2.imdecode(
+                            np.frombuffer(frame["jpeg"], np.uint8), cv2.IMREAD_COLOR
+                        )
                     frame_counts = Counter()
                     templates = self.templates(config["company_id"], config["site_id"])
                     names = {
@@ -585,6 +603,7 @@ class VisionRuntime:
                             templates,
                             frame_counts,
                             tracker=active_tracker,
+                            native_frame=native_frame,
                             on_progress=publish_progress,
                             at=frame["at"],
                             role="entry" if door_active else config["role"],
@@ -866,9 +885,12 @@ class VisionRuntime:
                                 ),
                                 "detection_score": round(t.latest.get("detection_score", 0), 3),
                             }
-                            for t in [track for track in tracks if track.latest.get("face_box")][
-                                :30
-                            ]
+                            for t in [
+                                track
+                                for track in tracks
+                                if track.latest.get("face_box")
+                                and track.latest.get("face_confirmed", True)
+                            ][:30]
                         ]
                         self.overlays[identifier] = {
                             "source_jpeg": frame["jpeg"],
@@ -883,7 +905,9 @@ class VisionRuntime:
                                     "box": list(track.box),
                                     "face_box": track.latest.get(
                                         "preview_face_box", track.latest.get("face_box")
-                                    ),
+                                    )
+                                    if track.latest.get("face_confirmed", True)
+                                    else None,
                                     "label": next(
                                         (
                                             label

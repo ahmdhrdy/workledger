@@ -9,6 +9,7 @@ import numpy as np
 import onnxruntime as ort
 
 from . import face_align
+from .providers import create_session
 
 MODEL_NAME = "adaface_ir50_ms1mv2.onnx"
 MODEL_REVISION = "adaface_ir50_ms1mv2:bgr112:127.5:v1"
@@ -29,11 +30,7 @@ class FaceEngine:
         options.inter_op_num_threads = 1
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.rec_session = ort.InferenceSession(
-            str(Path(settings.model_dir) / MODEL_NAME),
-            sess_options=options,
-            providers=["CPUExecutionProvider"],
-        )
+        self.rec_session = create_session(Path(settings.model_dir) / MODEL_NAME, options)
         input_info = self.rec_session.get_inputs()[0]
         self.rec_input_name = input_info.name
         if input_info.type != "tensor(float)" or input_info.shape[1:] != [3, 112, 112]:
@@ -48,12 +45,22 @@ class FaceEngine:
 
     def detect_faces(self, frame, threshold=None):
         with self.lock:
-            return self.detector.detect(
+            detections = self.detector.detect(
                 frame,
                 threshold=self.settings.live_detection_threshold
                 if threshold is None
                 else threshold,
             )
+            accepted = []
+            self.geometry_rejections = 0
+            for box, score, kps in detections:
+                try:
+                    face_align.detection_geometry(kps, box)
+                except ValueError:
+                    self.geometry_rejections += 1
+                    continue
+                accepted.append((box, score, kps))
+            return accepted
 
     def preprocess_and_align(self, frame, box, kps, minimum):
         h, w = frame.shape[:2]

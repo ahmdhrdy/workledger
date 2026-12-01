@@ -31,9 +31,9 @@ def test_slow_analysis_does_not_hide_visually_tracked_locked_face():
         result = preview.render(frame(moved, 10 + i * 0.1), metadata)
         count.append(result["people"])
         assert result["labels"][0]["name"] == "Employee" and result["labels"][0]["locked"]
-        assert result["labels"][0]["width"] > 0
+        assert (result["labels"][0]["width"] > 0) == (i <= 20)
     assert set(count) == {1} and result["analysis_age_ms"] == 7000
-    assert abs(result["labels"][0]["x"] * 640 - (120 + 28)) < 5
+    assert abs(result["labels"][0]["x"] * 640 - (100 + 28)) < 5
 
 
 def test_lost_visual_evidence_drops_geometry_even_if_identity_is_locked():
@@ -43,7 +43,8 @@ def test_lost_visual_evidence_drops_geometry_even_if_identity_is_locked():
     preview.render(source, metadata)
     for index in range(1, 15):
         result = preview.render(frame(np.zeros_like(scene()), 10 + index * 0.1), metadata)
-    assert not result["labels"]
+    assert all(label["width"] == 0 for label in result["labels"])
+    assert not preview.render(frame(np.zeros_like(scene()), 12.5), metadata)["labels"]
 
 
 def test_brief_head_flow_failure_uses_bounded_prediction():

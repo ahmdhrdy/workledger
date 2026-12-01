@@ -85,6 +85,7 @@ class PreviewTracker:
                 "face_points": self._points(gray, face, face=True) if face is not None else None,
                 "label": label,
                 "face_tracked_at": analysis["at"],
+                "face_validated_at": analysis["at"],
                 "body_tracked_at": analysis["at"],
                 "detected_at": analysis["at"],
                 "carried": False,
@@ -265,7 +266,8 @@ class PreviewTracker:
             identifier: entity
             for identifier, entity in self.entities.items()
             if min(entity["box"][2:] - entity["box"][:2]) >= 8
-            and at - max(entity["body_tracked_at"], entity["face_tracked_at"]) <= 0.75
+            and at - max(entity["body_tracked_at"], entity["face_tracked_at"])
+            <= (2.0 if entity["label"].get("locked") else 0.75)
         }
         self.gray, self.at = gray, at
 
@@ -314,6 +316,9 @@ class PreviewTracker:
                 for at, gray, _ in self.history:
                     if at > self.at:
                         self._advance(gray, at)
+                for person in analysis["persons"]:
+                    if person.get("face_box") is not None and person["id"] in self.entities:
+                        self.entities[person["id"]]["face_validated_at"] = timestamp
                 self._carry_door_ids(previous, timestamp)
                 incoming = {person["id"]: person for person in analysis["persons"]}
                 # Keep current visual geometry rather than snapping back to delayed inference.
@@ -331,6 +336,8 @@ class PreviewTracker:
                                 entity["face_points"] = replacement["face_points"]
                                 entity["face_tracked_at"] = replacement["face_tracked_at"]
                                 entity["head_velocity"] = replacement["head_velocity"]
+                                if incoming[identifier].get("face_box") is not None:
+                                    entity["face_validated_at"] = timestamp
                                 entity["geometry_state"] = replacement["geometry_state"]
                             entity["detected_at"] = analysis["at"]
                             entity["carried"] = False
@@ -347,6 +354,13 @@ class PreviewTracker:
                 height, width = current.shape
                 for identifier, entity in self.entities.items():
                     label = dict(entity["label"])
+                    if (
+                        timestamp - entity.get("face_validated_at", self.analysis_at) > 2
+                        or timestamp - max(entity["body_tracked_at"], entity["face_tracked_at"])
+                        > 0.25
+                    ):
+                        entity["face"] = None
+                        entity["face_points"] = None
                     if entity["face"] is None:
                         if not label.get("locked"):
                             continue

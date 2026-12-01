@@ -1040,7 +1040,7 @@ export default function LocalVision({
         <span>
           <i className={status?.model_state === "ready" ? "online-dot" : ""} />
           {status?.model_state === "ready"
-            ? "Four ML models ready · CPU"
+            ? `Four ML models ready · ${status.device}`
             : `Models: ${status?.model_state || "checking"}`}
         </span>
         <span>
@@ -1570,7 +1570,7 @@ export default function LocalVision({
         <section className="panel model-panel">
           <div className="panel-heading">
             <div>
-              <h2>Real inference, on your CPU</h2>
+              <h2>Real inference, on this device</h2>
               <p>
                 Face models use your local retinaface-resnet50.onnx and
                 adaface_ir50_ms1mv2.onnx files. Re-enroll employees after the
@@ -1630,11 +1630,14 @@ export default function LocalVision({
               {status?.message}
             </div>
             <p>
-              Recognition requires {status?.confirmation_frames} consecutive
-              matching frames, cosine score ≥ {status?.face_threshold} and a
-              runner-up margin ≥ {status?.face_margin}. Inference sampling is
-              capped at {status?.inference_fps_limit} FPS for workplace cameras;
-              entry/exit cameras receive priority up to{" "}
+              New face rectangles require 3 detector observations. Identity
+              locks with 2 of 3 valid matches; attendance requires{" "}
+              {status?.confirmation_frames}
+              fresh qualifying observations. Matching uses cosine score ≥{" "}
+              {status?.face_threshold}
+              and a runner-up margin ≥ {status?.face_margin}. Inference sampling
+              is capped at {status?.inference_fps_limit} FPS for workplace
+              cameras; entry/exit cameras receive priority up to{" "}
               {status?.portal_fps_limit} FPS.
             </p>
             <p className="note amber">

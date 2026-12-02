@@ -32,19 +32,31 @@ class DoorZoneInput(Strict):
     expected_version: int = Field(default=0, ge=0)
     active: bool = True
     name: str = Field(min_length=1, max_length=100)
-    zones: list[DoorPolygon] = Field(min_length=3, max_length=3)
+    zones: list[DoorPolygon] = Field(min_length=1, max_length=3)
+    mode: Literal["single", "directional"] = "single"
+    single_direction: Literal["entry", "exit", "camera", "alternate"] = "camera"
     entry_forward: bool = True
-    anchor: Literal["foot", "torso"] = "foot"
+    anchor: Literal["foot", "torso", "adaptive"] = "adaptive"
     inertia: int = Field(default=2, ge=2, le=10)
     stable_ms: int = Field(default=100, ge=50, le=2000)
-    max_gap_ms: int = Field(default=750, ge=100, le=1500)
+    max_gap_ms: int = Field(default=750, ge=100, le=2500)
     traversal_ms: int = Field(default=10000, ge=1000, le=30000)
     cooldown_ms: int = Field(default=1500, ge=0, le=10000)
     verification_wait_ms: int = Field(default=5000, ge=0, le=10000)
 
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_mode(cls, data):
+        # Existing clients/saved three-polygon payloads retain directional semantics.
+        if isinstance(data, dict) and "mode" not in data and len(data.get("zones", [])) == 3:
+            return {**data, "mode": "directional"}
+        return data
+
     @model_validator(mode="after")
     def valid(self):
-        if {z.role for z in self.zones} != {"a", "transition", "b"}:
+        if len({z.role for z in self.zones}) != len(self.zones):
+            raise ValueError("Polygon roles must be unique")
+        if self.mode == "directional" and {z.role for z in self.zones} != {"a", "transition", "b"}:
             raise ValueError("Draw exactly one A, Transition and B polygon")
         for i, left in enumerate(self.zones):
             a = np.asarray(left.points, np.float32)
@@ -85,6 +97,14 @@ class Passage:
     started: float = 0
     transitioned: bool = False
     identity_safe: bool = True
+    point: list | None = None
+    point_at: float = 0
+    point_zone: str | None = None
+    point_employee: str | None = None
+    point_verified: bool = False
+    body_box: list | None = None
+    interpolated_at: float | None = None
+    interpolation_bounds: list | None = None
 
 
 class DoorCrossingEngine:
@@ -94,6 +114,7 @@ class DoorCrossingEngine:
         self.pending = {}
         self.cooldowns = {}
         self.diagnostics = {}
+        self.single_states = {}
 
     def note(self, camera, track, reason, **details):
         diagnostic = self.diagnostics.setdefault(camera, {"tracks": {}, "counts": Counter()})
@@ -113,6 +134,12 @@ class DoorCrossingEngine:
             return "identity_association_ambiguous"
         if not observation.get("employee_id"):
             return "identity_not_locked"
+        if (
+            observation.get("face_lock_employee_id") == observation["employee_id"]
+            and observation.get("face_verified_at", -1) >= 0
+            and not observation.get("needs_reverification")
+        ):
+            return "verified_face_lock"
         if observation.get("attendance_employee_id") != observation["employee_id"]:
             return "no_qualifying_face_match"
         if observation.get("hits", 0) < observation.get("required_hits", 3):
@@ -123,11 +150,80 @@ class DoorCrossingEngine:
             return "face_evidence_expired"
         return "verified"
 
+    @staticmethod
+    def segment_regions(start, end, polygons):
+        """Exact polygon interior intervals along a segment; tangencies do not count."""
+        start, end = np.asarray(start, float), np.asarray(end, float)
+        delta = end - start
+
+        def cross(a, b):
+            return float(a[0] * b[1] - a[1] * b[0])
+
+        intervals = []
+        for role, polygon in polygons.items():
+            cuts = [0.0, 1.0]
+            for i, a in enumerate(polygon):
+                edge = polygon[(i + 1) % len(polygon)] - a
+                denominator = cross(delta, edge)
+                if abs(denominator) > 1e-9:
+                    t = cross(a - start, edge) / denominator
+                    u = cross(a - start, delta) / denominator
+                    if 0 <= t <= 1 and 0 <= u <= 1:
+                        cuts.append(t)
+            cuts = sorted(set(round(t, 9) for t in cuts))
+            for left, right in zip(cuts, cuts[1:]):
+                point = start + delta * ((left + right) / 2)
+                if right - left > 1e-7 and cv2.pointPolygonTest(polygon, tuple(point), False) > 0:
+                    intervals.append((left, right, role))
+        return sorted(intervals)
+
+    def bridge(self, state, zone, point, at, polygons, observation):
+        gap = at - state.point_at
+        if (
+            state.origin is None
+            or state.point is None
+            or zone not in {"a", "transition", "b"}
+            or not 0 < gap <= 2.5
+            or not state.identity_safe
+            or not state.point_verified
+            or not self.verified(observation, at)
+            or state.point_employee != observation.get("employee_id")
+        ):
+            return None
+        if state.body_box is not None and observation.get("body_box") is not None:
+            boxes = [np.asarray(box) for box in (state.body_box, observation["body_box"])]
+            body_scale = max(float(np.linalg.norm(box[2:] - box[:2])) for box in boxes)
+            if np.linalg.norm(np.asarray(point) - state.point) > body_scale * 2:
+                return None
+        intervals = self.segment_regions(state.point, point, polygons)
+        sequence = []
+        for _, _, role in intervals:
+            if not sequence or role != sequence[-1]:
+                sequence.append(role)
+        destination = "b" if state.origin == "a" else "a"
+        allowed = (
+            [state.origin],
+            [state.origin, "transition"],
+            [state.origin, "transition", destination],
+            ["transition", destination],
+        )
+        if sequence not in allowed or sequence[-1] != zone:
+            return None
+        if sum(right - left for left, right, _ in intervals) < 0.65:
+            return None
+        if zone == destination and "transition" not in sequence:
+            return None
+        enter = next(left for left, _, role in intervals if role == zone)
+        return state.point_at + enter * gap
+
     def observe(self, camera, config, observations, at):
         epoch = (config["id"], config["version"])
         changes = []
         if self.epochs.get(camera) != epoch:
             self.diagnostics.pop(camera, None)
+            self.single_states = {
+                key: value for key, value in self.single_states.items() if key[0] != camera
+            }
             self.states = {key: value for key, value in self.states.items() if key[0] != camera}
             for key, event in list(self.pending.items()):
                 if event["camera_id"] == camera:
@@ -178,20 +274,31 @@ class DoorCrossingEngine:
                 )
                 changes.append(dict(event))
                 del self.pending[event["id"]]
+        if config.get("mode", "directional") == "single":
+            from .single_zone import observe_single
+
+            changes.extend(observe_single(self, camera, config, observations, at, polygons))
+            return changes
         for observation in observations:
             key = (camera, str(observation["track_id"]))
             state = self.states.setdefault(key, Passage())
             if at <= state.seen:
                 continue
-            if not observation.get("reliable") or at - state.seen > config["max_gap_ms"] / 1000:
-                state = Passage()
-                self.states[key] = state
-            state.seen = at
             if not observation.get("reliable"):
+                # A failed optical-flow update is missing evidence, not a new person.
+                # Never advance geometry from it. Preserve the last reliable sample
+                # briefly so the existing guarded bridge can validate recovery.
+                if not observation.get("identity_reliable", True) or (
+                    state.point_employee is not None
+                    and observation.get("employee_id") not in (None, state.point_employee)
+                ):
+                    state.identity_safe = False
+                if at - state.seen > 2.5:
+                    self.states[key] = Passage()
                 self.note(camera, key[1], "body_anchor_unreliable", at=at)
                 continue
             point = observation.get(config["anchor"])
-            if point is None:
+            if point is None or len(point) != 2 or not np.isfinite(point).all():
                 self.note(camera, key[1], "selected_anchor_missing", at=at)
                 continue
             found = [
@@ -200,6 +307,31 @@ class DoorCrossingEngine:
                 if cv2.pointPolygonTest(polygon, tuple(point), False) > 0
             ]
             zone = found[0] if len(found) == 1 else None
+            needs_bridge = at - state.seen > config["max_gap_ms"] / 1000 or (
+                zone in {"a", "b"} and zone != state.origin and not state.transitioned
+            )
+            bridge_at = (
+                self.bridge(state, zone, point, at, polygons, observation) if needs_bridge else None
+            )
+            path_reset = None
+            if needs_bridge and state.origin and bridge_at is None:
+                path_reset = "Segment/gap did not meet verified corridor interpolation constraints"
+            if at - state.seen > config["max_gap_ms"] / 1000 and bridge_at is None:
+                state = Passage()
+                self.states[key] = state
+            if bridge_at is not None and zone != state.origin:
+                if not state.transitioned:
+                    state.started = state.point_at
+                state.transitioned = True
+                if zone in {"a", "b"}:
+                    state.interpolated_at = bridge_at
+                    state.interpolation_bounds = [state.point_at, at]
+                self.note(camera, key[1], "short_gap_interpolated", at=at, point=point, zone=zone)
+            state.seen = at
+            state.point, state.point_at, state.point_zone = list(point), at, zone
+            state.point_employee = observation.get("employee_id")
+            state.point_verified = self.verified(observation, at)
+            state.body_box = observation.get("body_box")
             if state.origin and not observation.get("identity_reliable", True):
                 state.identity_safe = False
             if zone != state.candidate:
@@ -229,12 +361,13 @@ class DoorCrossingEngine:
                 transitioned=state.transitioned,
                 verification=self.verification_reason(observation, at),
                 observed_hits=state.hits,
+                path_reset=path_reset,
             )
             if (
                 zone is None
                 or state.hits < config["inertia"]
                 or at - state.candidate_at + 1e-6 < config["stable_ms"] / 1000
-            ):
+            ) and bridge_at is None:
                 continue
             if zone == state.stable:
                 continue
@@ -253,11 +386,16 @@ class DoorCrossingEngine:
                 state.started = at
                 state.transitioned = False
                 state.identity_safe = observation.get("identity_reliable", True)
+                state.interpolated_at = state.interpolation_bounds = None
             elif state.transitioned:
                 forward = state.origin == "a" and zone == "b"
                 kind = "entry" if forward == config["entry_forward"] else "exit"
                 employee = observation.get("employee_id")
                 cooldown = (camera, employee or key[1], kind)
+                # A completed reverse trip re-arms the opposite direction immediately.
+                self.cooldowns.pop(
+                    (camera, employee or key[1], "exit" if kind == "entry" else "entry"), None
+                )
                 if at - self.cooldowns.get(cooldown, -1e9) >= config["cooldown_ms"] / 1000:
                     event = {
                         "id": str(uuid4()),
@@ -269,7 +407,13 @@ class DoorCrossingEngine:
                         "track_id": key[1],
                         "employee_id": employee,
                         "kind": kind,
-                        "occurred_at": state.candidate_at,
+                        "occurred_at": state.interpolated_at
+                        if state.interpolated_at is not None
+                        else state.candidate_at,
+                        "timestamp_precision": "interpolated"
+                        if state.interpolated_at is not None
+                        else "observed",
+                        "interpolation_bounds": state.interpolation_bounds,
                         "status": (
                             "review"
                             if not state.identity_safe
@@ -282,8 +426,6 @@ class DoorCrossingEngine:
                         "reason": (
                             "identity_association_ambiguous_during_traversal"
                             if not state.identity_safe
-                            else "verified"
-                            if self.verified(observation, at)
                             else self.verification_reason(observation, at)
                         ),
                         "confidence": observation.get("confidence"),
@@ -311,11 +453,13 @@ class DoorCrossingEngine:
                 state.started = at
                 state.transitioned = False
                 state.identity_safe = observation.get("identity_reliable", True)
+                state.interpolated_at = state.interpolation_bounds = None
             else:
                 state.origin = zone
                 state.started = at
                 state.transitioned = False
                 state.identity_safe = observation.get("identity_reliable", True)
+                state.interpolated_at = state.interpolation_bounds = None
         self.states = {
             key: value
             for key, value in self.states.items()
@@ -329,9 +473,7 @@ class DoorCrossingEngine:
         return bool(
             observation.get("reliable")
             and observation.get("identity_reliable", True)
-            and observation.get("employee_id")
-            and observation.get("attendance_employee_id") == observation["employee_id"]
-            and observation.get("hits", 0) >= observation.get("required_hits", 3)
             and not observation.get("needs_reverification")
-            and 0 <= at - observation.get("attendance_verified_at", -1e9) <= 5
+            and DoorCrossingEngine.verification_reason(observation, at)
+            in {"verified", "verified_face_lock"}
         )

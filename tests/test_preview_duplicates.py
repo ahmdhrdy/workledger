@@ -65,7 +65,7 @@ def test_nested_duplicate_and_carried_moving_duplicate():
     assert preview._visible_labels(labels) == [labels[1]]
 
 
-def test_preview_filter_does_not_modify_tracks_scores_or_count():
+def test_preview_filter_preserves_tracks_scores_while_body_count_deduplicates():
     preview = PreviewTracker()
     source = frame(scene(), 10)
     persons = [
@@ -82,7 +82,7 @@ def test_preview_filter_does_not_modify_tracks_scores_or_count():
     result = preview.render(source, metadata)
     assert len(result["labels"]) == 1
     assert set(preview.entities) == {1, 2} and set(preview.hints_at(10)) == {1, 2}
-    assert result["people"] == 2 and result["labels"][0]["score"] == 0.58
+    assert result["people"] == 1 and result["labels"][0]["score"] == 0.58
     assert metadata == original
 
 

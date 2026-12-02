@@ -341,6 +341,8 @@ export default function App() {
     [busy, setBusy] = useState(false);
   const [agentToken, setAgentToken] = useState("");
   const requestNumber = useRef(0);
+  const attendanceRequest = useRef(0);
+  const [liveError, setLiveError] = useState("");
   async function initialize() {
     try {
       const state = await api<{ required: boolean }>("/setup");
@@ -373,6 +375,7 @@ export default function App() {
   async function load() {
     if (!siteId || !day || !workspace) return;
     const number = ++requestNumber.current;
+    const attendanceNumber = ++attendanceRequest.current;
     setLoading(true);
     setError("");
     const q = `site_id=${encodeURIComponent(siteId)}`,
@@ -397,16 +400,25 @@ export default function App() {
             : Promise.resolve([]),
         ]);
       if (number === requestNumber.current)
-        setData({
-          rows: attendance.rows,
-          unknown: attendance.unknown_events,
+        setData((previous) => ({
+          rows:
+            attendanceNumber === attendanceRequest.current
+              ? attendance.rows
+              : previous.rows,
+          unknown:
+            attendanceNumber === attendanceRequest.current
+              ? attendance.unknown_events
+              : previous.unknown,
           employees,
           cameras,
-          events,
+          events:
+            attendanceNumber === attendanceRequest.current
+              ? events
+              : previous.events,
           runs,
           audit,
           agents,
-        });
+        }));
     } catch (err) {
       if (number === requestNumber.current) setError((err as Error).message);
     } finally {
@@ -423,6 +435,67 @@ export default function App() {
     }, 10000);
     return () => clearInterval(timer);
   }, [siteId, day, workspace, modal, review, busy]);
+  // Attendance reads are independent of the slower workspace/approval requests.
+  useEffect(() => {
+    if (!workspace || !siteId || !day) return;
+    let cancelled = false,
+      active = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const scope = `site_id=${encodeURIComponent(siteId)}&day=${day}`;
+    async function tick() {
+      if (cancelled || active) return;
+      clearTimeout(timer);
+      if (document.hidden) {
+        timer = setTimeout(tick, 2000);
+        return;
+      }
+      active = true;
+      const number = ++attendanceRequest.current;
+      try {
+        const [attendanceResult, eventsResult] = await Promise.allSettled([
+          api<{ rows: Attendance[]; unknown_events: number }>(
+            `/attendance?${scope}`,
+          ),
+          api<Event[]>(`/events?${scope}`),
+        ]);
+        if (attendanceResult.status === "rejected")
+          throw attendanceResult.reason;
+        const attendance = attendanceResult.value;
+        if (!cancelled && number === attendanceRequest.current) {
+          setData((previous) => ({
+            ...previous,
+            rows: attendance.rows,
+            unknown: attendance.unknown_events,
+            events:
+              eventsResult.status === "fulfilled"
+                ? eventsResult.value
+                : previous.events,
+          }));
+          setLiveError("");
+        }
+      } catch (error) {
+        if (!cancelled)
+          setLiveError(
+            `Live attendance refresh failed: ${(error as Error).message}`,
+          );
+      } finally {
+        active = false;
+        if (!cancelled) timer = setTimeout(tick, 2000);
+      }
+    }
+    void tick();
+    const refresh = () => {
+      void tick();
+    };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("workledger:door-events", refresh);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("workledger:door-events", refresh);
+    };
+  }, [workspace, siteId, day]);
   async function mutate(action: () => Promise<unknown>, message: string) {
     setBusy(true);
     try {
@@ -742,6 +815,11 @@ export default function App() {
               >
                 <X size={16} />
               </button>
+            </div>
+          )}
+          {liveError && (
+            <div className="alert error" role="alert">
+              {liveError}
             </div>
           )}
           {view === "Overview" && (
@@ -1113,11 +1191,19 @@ function AttendanceTable({
               </td>
               <td className="time-cell">{clock(row.last_out, zone)}</td>
               <td>
-                {row.inside_minutes ? minutes(row.inside_minutes) : "—"}
+                {(row.live_inside_minutes ?? row.inside_minutes)
+                  ? minutes(row.live_inside_minutes ?? row.inside_minutes)
+                  : "—"}
+                <small className="muted block">
+                  {row.trip_count ?? 0} completed trips ·{" "}
+                  {row.live_status === "unseen"
+                    ? "No confirmed movements"
+                    : row.currently_inside
+                      ? "IN / At office"
+                      : "OUT / Away"}
+                </small>
                 {row.currently_inside && (
-                  <small className="muted block">
-                    Final exit missing / open
-                  </small>
+                  <small className="muted block">Currently in office</small>
                 )}
               </td>
               <td>{row.away_minutes ? minutes(row.away_minutes) : "—"}</td>

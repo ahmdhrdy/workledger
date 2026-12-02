@@ -41,7 +41,7 @@ class PgVectorMatcher:
                 )
             db.commit()
 
-    def match(self, embedding, yaw_ratio):
+    def match(self, embedding, yaw_ratio, masked=False):
         vector = np.asarray(embedding, np.float32).reshape(-1)
         norm = np.linalg.norm(vector)
         if vector.shape != (512,) or not np.isfinite(vector).all() or norm < 1e-8:
@@ -72,4 +72,6 @@ class PgVectorMatcher:
             if yaw_ratio >= 0.5
             else (self.local.side_threshold, self.local.side_margin)
         )
+        if masked:
+            threshold, margin = self.local.masked_threshold, 0.06
         return (str(employee) if best >= threshold and gap >= margin else None), best, gap

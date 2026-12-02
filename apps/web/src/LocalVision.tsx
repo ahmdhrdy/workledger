@@ -21,7 +21,7 @@ import { api, post, minutes } from "./api";
 import type { Employee } from "./api";
 import CameraZones from "./CameraZones";
 import DoorZoneEditor from "./DoorZoneEditor";
-import DoorwayTimeLogs from "./DoorwayTimeLogs";
+import DoorwayMonitor from "./DoorwayMonitor";
 import { EnrollmentPhotos, SavedEnrollmentSamples } from "./EnrollmentPhotos";
 import type { EnrollmentSample } from "./EnrollmentPhotos";
 import DailyProfiles from "./DailyProfiles";
@@ -67,6 +67,8 @@ type ModelStatus = {
   side_face_margin?: number;
   attendance_face_threshold?: number;
   confirmation_frames: number;
+  identity_lock_votes?: number;
+  preview_min_hits?: number;
   inference_fps_limit: number;
   portal_fps_limit: number;
   model_id?: string;
@@ -105,6 +107,7 @@ type Tab =
   | "Cameras"
   | "Face enrollment"
   | "Presence"
+  | "Time logs"
   | "Identity review"
   | "Model status"
   | "Daily matrices";
@@ -349,15 +352,6 @@ function Preview({
                   </g>
                 );
               })()}
-            {geometry.anchors?.map((anchor) => (
-              <circle
-                key={`anchor-${anchor.track_id}`}
-                cx={anchor.point[0]}
-                cy={anchor.point[1]}
-                r={0.005}
-                fill={anchor.reliable ? "#fff" : "#aaa"}
-              />
-            ))}
             {geometry.zones?.map((zone, index) => (
               <g key={index}>
                 <polygon
@@ -988,6 +982,7 @@ export default function LocalVision({
             "Face enrollment",
             "Daily matrices",
             "Presence",
+            "Time logs",
             "Identity review",
             "Model status",
           ] as Tab[]
@@ -1040,7 +1035,7 @@ export default function LocalVision({
         <span>
           <i className={status?.model_state === "ready" ? "online-dot" : ""} />
           {status?.model_state === "ready"
-            ? `Four ML models ready · ${status.device}`
+            ? "Four ML models ready · CPU"
             : `Models: ${status?.model_state || "checking"}`}
         </span>
         <span>
@@ -1570,7 +1565,7 @@ export default function LocalVision({
         <section className="panel model-panel">
           <div className="panel-heading">
             <div>
-              <h2>Real inference, on this device</h2>
+              <h2>Real inference, on your CPU</h2>
               <p>
                 Face models use your local retinaface-resnet50.onnx and
                 adaface_ir50_ms1mv2.onnx files. Re-enroll employees after the
@@ -1630,11 +1625,9 @@ export default function LocalVision({
               {status?.message}
             </div>
             <p>
-              New face rectangles require 3 detector observations. Identity
-              locks with 2 of 3 valid matches; attendance requires{" "}
-              {status?.confirmation_frames}
-              fresh qualifying observations. Matching uses cosine score ≥{" "}
-              {status?.face_threshold}
+              Identity locks after {status?.identity_lock_votes} matching votes
+              in five observations. New boxes require {status?.preview_min_hits}{" "}
+              detector hits. Unmasked cosine score ≥ {status?.face_threshold}{" "}
               and a runner-up margin ≥ {status?.face_margin}. Inference sampling
               is capped at {status?.inference_fps_limit} FPS for workplace
               cameras; entry/exit cameras receive priority up to{" "}
@@ -1672,6 +1665,13 @@ export default function LocalVision({
           </div>
         </section>
       )}
+      {tab === "Time logs" && (
+        <DoorwayMonitor
+          cameras={cameras}
+          canManage={canManage}
+          editZones={setDoorCamera}
+        />
+      )}
       {edit !== undefined && (
         <CameraForm
           siteId={siteId}
@@ -1687,7 +1687,6 @@ export default function LocalVision({
         <Dialog title={previewCamera.name} close={() => setSelected(null)}>
           <div className="modal-form">
             <Preview camera={previewCamera} />
-            <DoorwayTimeLogs camera={previewCamera} />
             {canManage && (
               <button
                 className="button secondary"

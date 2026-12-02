@@ -136,30 +136,22 @@ def scheduler():
     return model, vector, calls
 
 
-def test_scheduler_confirms_before_caching_and_throttles_only_failed_matches():
+def test_scheduler_skips_all_embeddings_after_lock_even_when_match_would_drop():
     model, vector, calls = scheduler()
-    model.settings.face_verify_seconds = 1
-    tracker = Tracker()
+    tracker = Tracker(settings=model.settings)
     matcher = PoseAdaptiveMatcher(["employee"], [vector])
     image = np.zeros((120, 120, 3), np.uint8)
     for at in (1, 1.1, 1.2):
         people = model.analyze(image, [], tracker=tracker, at=at, matcher=matcher)
         track = tracker.update(people, at)[0]
-    assert len(calls) == 3 and track.hits == 3
-    people = model.analyze(image, [], tracker=tracker, at=1.3, matcher=matcher)
-    track = tracker.update(people, 1.3)[0]
-    assert len(calls) == 3 and track.method == "face_cached"
+    assert len(calls) == 2 and track.is_locked
     vector[:] = 0
     vector[1] = 1
-    people = model.analyze(image, [], tracker=tracker, at=2.5, matcher=matcher, role="entry")
-    tracker.update(people, 2.5)
-    assert len(calls) == 4 and people[0]["employee_id"] is None
-    assert track.is_locked and track.employee_id == "employee"
-    people = model.analyze(image, [], tracker=tracker, at=2.7, matcher=matcher, role="entry")
-    tracker.update(people, 2.7)
-    assert len(calls) == 4 and people[0]["employee_id"] is None
-    model.analyze(image, [], tracker=tracker, at=3.6, matcher=matcher, role="entry")
-    assert len(calls) == 5
+    for at in (1.3, 2.5, 2.7, 3.6):
+        people = model.analyze(image, [], tracker=tracker, at=at, matcher=matcher)
+        tracker.update(people, at)
+        assert people[0]["employee_id"] == "employee" and people[0]["recognition_skipped"]
+    assert len(calls) == 2
 
 
 def test_empty_gallery_skips_embeddings():

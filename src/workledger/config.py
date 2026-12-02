@@ -27,27 +27,30 @@ class Settings(BaseSettings):
     )
     inference_fps: float = 2.0
     portal_inference_fps: float = 5.0
-    face_threshold: float = 0.42
-    face_margin: float = 0.08
-    side_face_threshold: float = 0.42
+    face_threshold: float = 0.40
+    face_margin: float = 0.06
+    side_face_threshold: float = 0.40
     side_face_margin: float = 0.06
     attendance_face_threshold: float = 0.45
     attendance_face_margin: float = 0.08
     gallery_backend: Literal["local", "pgvector"] = "local"
     detector_size: int = Field(default=640, ge=320, le=1280, multiple_of=32)
-    live_detection_threshold: float = Field(default=0.45, ge=0.3, le=1)
+    live_detection_threshold: float = Field(default=0.50, ge=0.3, le=1)
     enrollment_detection_threshold: float = Field(default=0.70, ge=0.5, le=1)
     enrollment_face_min_pixels: int = Field(default=65, ge=32, le=512)
     face_edge_margin: int = Field(default=0, ge=0, le=20)
     face_yaw_min: float = Field(default=0.20, ge=0, le=1)
-    face_blur_min: float = Field(default=60.0, ge=0)
+    face_blur_min: float = Field(default=35.0, ge=0)
     face_verify_seconds: float = Field(default=5.0, gt=0, le=30)
     portal_verify_seconds: float = Field(default=0.5, gt=0, le=2)
     masked_augmentation: bool = False
     reid_threshold: float = 0.82
     reid_margin: float = 0.08
-    face_min_pixels: int = Field(default=4, ge=4, le=256)
+    face_min_pixels: int = Field(default=0, ge=0, le=256)
     confirmation_frames: int = 3
+    identity_lock_votes: int = Field(default=2, ge=2, le=5)
+    preview_min_hits: int = Field(default=3, ge=3, le=5)
+    masked_face_threshold: float = 0.33
     track_lost_seconds: float = Field(default=5.0, ge=1, le=10)
     recovery_seconds: float = Field(default=8.0, ge=5, le=15)
     identity_vote_seconds: float = Field(default=8.0, ge=2, le=30)
@@ -59,7 +62,7 @@ class Settings(BaseSettings):
     decode_threads: int = Field(default=2, ge=1, le=4)
     unknown_face_retry_seconds: float = Field(default=1.0, gt=0, le=5)
     body_feature_seconds: float = Field(default=2.0, gt=0, le=10)
-    person_detection_threshold: float = Field(default=0.3, ge=0.1, le=0.95)
+    person_detection_threshold: float = Field(default=0.55, ge=0.1, le=0.95)
 
     def validate_production(self):
         if self.mode == "production":

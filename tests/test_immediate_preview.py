@@ -15,13 +15,12 @@ from workledger.vision.tracking import Tracker, portal_ready
 
 
 @pytest.mark.parametrize("pose", [0.9, 0.3])
-def test_two_matches_lock_front_or_side_but_attendance_needs_three(pose):
+def test_first_qualifying_front_or_side_match_has_immediate_sticky_display(pose):
     tracker = Tracker(confirmations=3)
     first = step(tracker, [observation(yaw_ratio=pose)], 1)[0]
-    assert not first.is_locked and first.hits == 1
+    assert first.is_locked and first.display_employee_id == "one" and first.hits == 1
     assert not portal_ready(first, {}, (480, 640), 1, 3)
     second = step(tracker, [observation(yaw_ratio=pose)], 1.1)[0]
-    assert second.is_locked and second.display_employee_id == "one"
     assert not portal_ready(second, {}, (480, 640), 1.1, 3)
     third = step(tracker, [observation(yaw_ratio=pose)], 1.2)[0]
     assert portal_ready(third, {}, (480, 640), 1.2, 3)
@@ -104,17 +103,17 @@ def test_same_frame_detection_then_match_updates_label_without_next_frame():
     person = {"box": [10, 10, 100, 100], "face_box": [10, 10, 100, 100], "detection_score": 0.9}
     raw = detection_overlay(source, [person], tracker, {"one": "Employee"}, "detected")
     result = preview.render(source, raw)
-    assert result["labels"][0]["width"] > 0.5 and result["labels"][0]["name"] == "Checking"
+    assert result["labels"] == []  # First unmatched rectangle is display-filtered.
     person.update(employee_id="one", method="face", score=0.6)
+    tracker.update([person], source["at"])
     match = detection_overlay(source, [person], tracker, {"one": "Employee"}, "matched")
     result = preview.render(source, match)
-    assert result["labels"][0]["name"] == "Checking" and not result["labels"][0]["locked"]
+    assert result["labels"][0]["name"] == "Employee" and result["labels"][0]["locked"]
     assert match["at"] == raw["at"] and match["revision"] > raw["revision"]
 
 
 def test_low_score_progress_keeps_existing_locked_employee_name():
     tracker = Tracker()
-    step(tracker, [observation()], 0.9)
     known = step(tracker, [observation()], 1)[0]
     source = frame(np.zeros((480, 640, 3), np.uint8), 1.1)
     source["shape"] = (480, 640, 3)
@@ -141,8 +140,7 @@ def test_same_frame_match_metadata_does_not_replay_video_again():
 
     preview._seed = no_replay
     person.update(employee_id="one", method="face", score=0.6)
-    tracker.update([dict(person)], source["at"] - 0.2)
-    tracker.update([dict(person)], source["at"] - 0.1)
+    tracker.update([person], source["at"])
     result = preview.render(
         source, detection_overlay(source, [person], tracker, {"one": "Employee"}, "matched")
     )
@@ -162,7 +160,42 @@ def test_unidentified_face_is_not_delayed_by_failed_match_retry_timer():
     vector[0] = 1
     next_frame = model.analyze(image, [], tracker=tracker, at=1.1, matcher=matcher)
     track = tracker.update(next_frame, 1.1)[0]
-    assert len(calls) == 2 and not track.is_locked
-    people = model.analyze(image, [], tracker=tracker, at=1.2, matcher=matcher)
-    track = tracker.update(people, 1.2)[0]
-    assert len(calls) == 3 and track.is_locked and track.display_employee_id == "one"
+    assert len(calls) == 2 and track.is_locked and track.display_employee_id == "one"
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_unassigned_face_is_recognized_without_borrowing_body_or_counting_it(ambiguous):
+    model, vector, calls = scheduler()
+
+    def body(box):
+        return {
+            "box": box,
+            "body": None,
+            "person_detected": True,
+            "employee_id": None,
+            "method": "unknown",
+            "score": 0.0,
+            "face_vector": None,
+        }
+
+    # Either two equally plausible bodies, or a face below the head-association band.
+    bodies = (
+        [body([0, 0, 120, 120]), body([0, 0, 120, 120])] if ambiguous else [body([0, 0, 120, 70])]
+    )
+    model._people = lambda _: list(bodies)
+    progress = []
+    people = model.analyze(
+        np.zeros((120, 120, 3), np.uint8),
+        [],
+        at=1,
+        role="entry",
+        matcher=PoseAdaptiveMatcher(["one"], [vector]),
+        on_progress=lambda people, stage: progress.append((stage, [dict(p) for p in people])),
+    )
+    faces = [p for p in people if p.get("face_box") is not None]
+    assert len(faces) == 1 and faces[0]["employee_id"] == "one"
+    assert faces[0]["person_detected"] is False and calls == [1]
+    assert all(p["employee_id"] is None for p in bodies)
+    assert any(
+        stage == "detected" and any(p.get("face_box") for p in rows) for stage, rows in progress
+    )

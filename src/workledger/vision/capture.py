@@ -22,68 +22,65 @@ def _publish(output, value):
             pass
 
 
-def preview_image(frame):
-    import cv2
+class LatestRTSPReader:
+    """Only this daemon owns grab/retrieve; encoding cannot stop socket draining."""
 
-    height, width = frame.shape[:2]
-    return cv2.resize(frame, (1280, round(height * 1280 / width))) if width > 1280 else frame
+    def __init__(self, capture, stop):
+        self.capture, self.stop = capture, stop
+        self.request = threading.Event()
+        self.condition = threading.Condition()
+        self.frame = None
+        self.sequence = 0
+        self.failed = False
+        self.closed = threading.Event()
+        self.grabs = deque()
+        self.thread = threading.Thread(target=self.run, name="rtsp-latest-reader", daemon=True)
+        self.thread.start()
 
+    def run(self):
+        try:
+            while not self.stop.is_set() and not self.closed.is_set():
+                if not self.capture.grab():
+                    raise RuntimeError("Stream interrupted")
+                tick = time.monotonic()
+                self.grabs.append(tick)
+                while self.grabs and tick - self.grabs[0] >= 5:
+                    self.grabs.popleft()
+                if self.request.is_set():
+                    self.request.clear()
+                    okay, frame = self.capture.retrieve()
+                    if not okay:
+                        raise RuntimeError("Frame conversion failed")
+                    with self.condition:
+                        self.frame = (time.time(), frame, len(self.grabs) / 5)
+                        self.sequence += 1
+                        self.condition.notify_all()
+        except Exception:
+            with self.condition:
+                self.failed = True
+                self.condition.notify_all()
+        finally:
+            self.capture.release()
 
-class LatestDecodedFrame:
-    """One immutable native array reference; encoding cannot block the reader."""
+    def latest(self, timeout=5):
+        with self.condition:
+            previous = self.sequence
+            self.request.set()
+            ready = self.condition.wait_for(
+                lambda: self.sequence > previous or self.failed or self.stop.is_set(), timeout
+            )
+            if not ready or self.failed or self.stop.is_set():
+                raise RuntimeError("RTSP reader unavailable")
+            return self.frame
 
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.value = None
-
-    def put(self, value):
-        with self.lock:
-            self.value = value
-
-    def get(self):
-        with self.lock:
-            return self.value
-
-
-def drain_capture(capture, latest, stop, failed, live_fps):
-    import time
-
-    from .timing import FrameCadence
-
-    cadence, decoded = FrameCadence(), deque()
-    try:
-        while not stop.is_set():
-            if not capture.grab():
-                break
-            now, tick = time.time(), time.monotonic()
-            decoded.append(tick)
-            while decoded and tick - decoded[0] >= 5:
-                decoded.popleft()
-            if not cadence.ready(tick, live_fps):
-                continue
-            okay, frame = capture.retrieve()
-            if not okay:
-                break
-            # OpenCV returns a new array; it is never mutated after publication.
-            latest.put({"native": frame, "at": now, "decoded_fps": round(len(decoded) / 5, 1)})
-    finally:
-        failed.set()
-
-
-def native_server(connection, latest, stop):
-    try:
-        while not stop.is_set():
-            if connection.poll(0.1):
-                connection.recv()
-                connection.send(latest.get())
-    except (EOFError, OSError):
-        pass
-    finally:
-        connection.close()
+    def close(self):
+        self.closed.set()
+        self.thread.join(timeout=0.1)
 
 
-def capture_process(config, output, stop, native_connection=None):
-    # Avoid exposing RTSP credentials through native diagnostics.
+def capture_process(config, output, stop):
+    # Native FFmpeg diagnostics can include URLs and passwords. They must never
+    # reach the service console; expose only fixed, credential-free status codes.
     with open(os.devnull, "w") as sink:
         os.dup2(sink.fileno(), 2)
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
@@ -92,18 +89,14 @@ def capture_process(config, output, stop, native_connection=None):
         import cv2
 
         from .onvif import rtsp_url
+        from .timing import FrameCadence
 
         cv2.setNumThreads(1)
-        latest = LatestDecodedFrame()
-        if native_connection is not None:
-            threading.Thread(
-                target=native_server, args=(native_connection, latest, stop), daemon=True
-            ).start()
+
         backoff = 2
-        fps = min(config.get("live_fps", 15), 15)
         while not stop.is_set():
-            capture, reader = None, None
-            reader_stop, failed = threading.Event(), threading.Event()
+            capture = None
+            reader = None
             try:
                 _publish(output, {"state": "connecting", "at": time.time()})
                 capture = cv2.VideoCapture(
@@ -121,38 +114,41 @@ def capture_process(config, output, stop, native_connection=None):
                 if not capture.isOpened():
                     raise RuntimeError("Camera unavailable")
                 source_fps = capture.get(cv2.CAP_PROP_FPS)
-                reader = threading.Thread(
-                    target=drain_capture,
-                    args=(capture, latest, reader_stop, failed, fps),
-                    daemon=True,
-                )
-                reader.start()
-                published = None
-                while not stop.is_set() and not failed.is_set():
-                    packet = latest.get()
-                    if packet and packet["at"] != published:
-                        native = packet["native"]
-                        height, width = native.shape[:2]
-                        okay, jpeg = cv2.imencode(
-                            ".jpg", preview_image(native), [cv2.IMWRITE_JPEG_QUALITY, 82]
+                cadence = FrameCadence()
+                reader = LatestRTSPReader(capture, stop)
+                while not stop.is_set():
+                    if not cadence.ready(time.monotonic(), min(config.get("live_fps", 10), 15)):
+                        stop.wait(0.002)
+                        continue
+                    now, native, decoded_fps = reader.latest()
+                    height, width = native.shape[:2]
+                    frame = native
+                    native_jpeg = None
+                    if width > 1280:
+                        okay, encoded_native = cv2.imencode(
+                            ".jpg", native, [cv2.IMWRITE_JPEG_QUALITY, 95]
                         )
-                        if okay:
-                            _publish(
-                                output,
-                                {
-                                    "state": "online",
-                                    "at": packet["at"],
-                                    "jpeg": jpeg.tobytes(),
-                                    "decoded_fps": packet["decoded_fps"],
-                                    "source_width": width,
-                                    "source_height": height,
-                                    "source_fps": source_fps,
-                                },
-                            )
-                            published, backoff = packet["at"], 2
-                    stop.wait(1 / fps)
-                if not stop.is_set():
-                    raise RuntimeError("Stream interrupted")
+                        if not okay:
+                            raise RuntimeError("Native frame conversion failed")
+                        native_jpeg = encoded_native.tobytes()
+                        frame = cv2.resize(native, (1280, round(height * 1280 / width)))
+
+                    okay, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                    if okay:
+                        _publish(
+                            output,
+                            {
+                                "state": "online",
+                                "at": now,
+                                "jpeg": jpeg.tobytes(),
+                                "decoded_fps": round(decoded_fps, 1),
+                                "native_jpeg": native_jpeg or jpeg.tobytes(),
+                                "source_width": width,
+                                "source_height": height,
+                                "source_fps": source_fps,
+                            },
+                        )
+                        backoff = 2
             except Exception:
                 _publish(
                     output,
@@ -163,12 +159,10 @@ def capture_process(config, output, stop, native_connection=None):
                     },
                 )
             finally:
-                reader_stop.set()
                 if reader is not None:
-                    reader.join(timeout=4.5)
-                if capture is not None and (reader is None or not reader.is_alive()):
+                    reader.close()
+                if capture is not None and reader is None:
                     capture.release()
-                latest.put(None)
             stop.wait(backoff)
             backoff = min(30, backoff * 2)
 
@@ -178,16 +172,10 @@ class Decoder:
         context = mp.get_context("spawn")
         self.output = context.Queue(maxsize=1)
         self.stop_event = context.Event()
-        self.native_connection, native_child = context.Pipe()
-        self.native_pending = False
-        self.native_lock = threading.Lock()
         self.process = context.Process(
-            target=capture_process,
-            args=(config, self.output, self.stop_event, native_child),
-            daemon=True,
+            target=capture_process, args=(config, self.output, self.stop_event), daemon=True
         )
         self.process.start()
-        native_child.close()
         self.started = time.time()
 
     def poll(self):
@@ -198,29 +186,11 @@ class Decoder:
             except queue.Empty:
                 return latest
 
-    def native_frame(self, timeout=0.25):
-        """At most one outstanding native-frame RPC; no native-image FIFO."""
-        with self.native_lock:
-            try:
-                if not self.native_pending:
-                    self.native_connection.send("latest")
-                    self.native_pending = True
-                if not self.native_connection.poll(timeout):
-                    return None
-                packet = self.native_connection.recv()
-                self.native_pending = False
-                if packet and time.time() - packet["at"] <= 3:
-                    return packet
-            except (EOFError, OSError):
-                self.native_pending = False
-            return None
-
     def close(self):
         self.stop_event.set()
         self.process.join(timeout=1)
         if self.process.is_alive():
             self.process.terminate()
             self.process.join(timeout=2)
-        self.native_connection.close()
         self.output.close()
         self.output.cancel_join_thread()

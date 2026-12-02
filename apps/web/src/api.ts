@@ -39,6 +39,15 @@ export type Attendance = {
   employee: Employee;
   business_date: string;
   first_in: string | null;
+  first_entry?: string | null;
+  live_inside_minutes?: number;
+  live_status?: string;
+  trip_count?: number;
+  trip_intervals?: {
+    entry: string;
+    exit: string | null;
+    minutes: number | null;
+  }[];
   last_out: string | null;
   inside_minutes: number;
   away_minutes: number;

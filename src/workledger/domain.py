@@ -24,7 +24,7 @@ def business_date(moment: datetime, timezone: str, shift_start: str) -> date:
     return local.date()
 
 
-def attendance(events, day: date, site) -> dict:
+def attendance(events, day: date, site, as_of: datetime | None = None) -> dict:
     events = sorted(
         (
             e
@@ -44,7 +44,8 @@ def attendance(events, day: date, site) -> dict:
     intervals, away = [], []
     inside_since = None
     away_since = None
-    first_in = last_out = None
+    first_in = min((utc(e.occurred_at) for e in confirmed if e.kind == "entry"), default=None)
+    last_out = max((utc(e.occurred_at) for e in confirmed if e.kind == "exit"), default=None)
     for event in confirmed:
         at = utc(event.occurred_at)
         if event.kind == "entry":
@@ -62,7 +63,6 @@ def attendance(events, day: date, site) -> dict:
                 continue
             intervals.append((inside_since, at))
             inside_since = None
-            last_out = at
             away_since = at
     if inside_since is not None:
         issues.append("Missing final exit / day still open")
@@ -76,8 +76,31 @@ def attendance(events, day: date, site) -> dict:
         if first_in
         else 0
     )
+    current = utc(as_of or datetime.now(UTC))
+    live_minutes = minutes
+    if (
+        inside_since is not None
+        and current >= inside_since
+        and business_date(current, site.timezone, site.shift_start) == day
+    ):
+        live_minutes += int((current - inside_since).total_seconds() // 60)
+    trips = [
+        {"entry": start, "exit": end, "minutes": int((end - start).total_seconds() // 60)}
+        for start, end in intervals
+    ]
+    if inside_since is not None:
+        trips.append({"entry": inside_since, "exit": None, "minutes": None})
     return {
         "business_date": day.isoformat(),
+        "first_entry": first_in,
+        "live_status": "inside"
+        if inside_since is not None
+        else "outside"
+        if confirmed
+        else "unseen",
+        "live_inside_minutes": live_minutes,
+        "trip_intervals": trips,
+        "trip_count": len(intervals),
         "first_in": first_in,
         "last_out": last_out,
         "inside_minutes": minutes,

@@ -81,7 +81,7 @@ def test_blur_gate_is_preserved_for_side_views():
         )
 
 
-def test_acceptable_side_view_reverifies_existing_identity():
+def test_acceptable_side_view_keeps_identity_without_reembedding():
     model, vector, calls = scheduler()
     tracker = Tracker()
     matcher = PoseAdaptiveMatcher(["employee"], [vector])
@@ -98,15 +98,10 @@ def test_acceptable_side_view_reverifies_existing_identity():
     # Detector observations continued while embeddings were cached/quality-gated.
     track.seen = 7
     people = model.analyze(
-        np.zeros((120, 120, 3), np.uint8),
-        [],
-        tracker=tracker,
-        at=7.1,
-        matcher=matcher,
-        role="entry",
+        np.zeros((120, 120, 3), np.uint8), [], tracker=tracker, at=7.1, matcher=matcher
     )
     refreshed = tracker.update(people, 7.1)[0]
-    assert refreshed.is_locked and refreshed.verified_at == 7.1 and len(calls) >= 4
+    assert refreshed.is_locked and refreshed.verified_at == 1 and len(calls) == 1
 
 
 def test_side_view_cannot_overwrite_locked_identity_even_with_high_score():

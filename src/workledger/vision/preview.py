@@ -8,11 +8,12 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
+from .face_align import landmark_geometry, norm_crop
 from .tracking import iou
 
 
 class PreviewTracker:
-    def __init__(self, max_age=5.0):
+    def __init__(self, max_age=5.0, min_hits=2):
         self.lock = threading.RLock()
         self.history = deque(maxlen=180)
         self.snapshots = deque(maxlen=180)
@@ -23,8 +24,14 @@ class PreviewTracker:
         self.entities = {}
         self.face_memory = {}
         self.max_age = max_age
+        self.min_hits = min_hits
         self.result_key = None
         self.result = None
+        self.door_model_ids = {}
+        self.display_hits = {}
+        self.display_known = set()
+        self.display_confirmed = set()
+        self.display_source_at = -1.0
 
     @staticmethod
     def _gray(jpeg):
@@ -49,8 +56,17 @@ class PreviewTracker:
 
     def _seed(self, analysis):
         cached = next((item for item in reversed(self.history) if item[0] == analysis["at"]), None)
-        gray, (width, height) = (
-            (cached[1], cached[2]) if cached is not None else self._gray(analysis["source_jpeg"])
+        native = cv2.imdecode(np.frombuffer(analysis["source_jpeg"], np.uint8), cv2.IMREAD_COLOR)
+        if native is None:
+            raise ValueError("Invalid native analysis frame")
+        height, width = native.shape[:2]
+        target_shape = (max(1, round(height * 640 / width)), 640)
+        gray = (
+            cached[1]
+            if cached is not None and cached[1].shape == target_shape
+            else cv2.resize(
+                cv2.cvtColor(native, cv2.COLOR_BGR2GRAY), (target_shape[1], target_shape[0])
+            )
         )
         scale = np.array([gray.shape[1] / width, gray.shape[0] / height] * 2)
         entities = {}
@@ -72,9 +88,43 @@ class PreviewTracker:
                     size = np.maximum(box[2:] - box[:2], 1)
                     face = np.tile(box[:2], 2) + memory["relative"] * np.tile(size, 2)
                     label = label or dict(memory["label"])
+            face_jpeg, preview_kind = None, None
+            if person.get("face_box") is not None:
+                if native is not None:
+                    bounds = np.asarray(person["face_box"], dtype=float)
+                    try:
+                        landmark_geometry(person.get("face_landmarks"), bounds)
+                        crop = norm_crop(native, person["face_landmarks"])
+                        preview_kind = "aligned"
+                    except (ValueError, TypeError, cv2.error):
+                        x1, y1, x2, y2 = bounds.astype(int)
+                        crop = native[
+                            max(0, y1) : min(native.shape[0], y2),
+                            max(0, x1) : min(native.shape[1], x2),
+                        ]
+                        preview_kind = "cropped"
+                    if crop.size:
+                        ok, encoded = cv2.imencode(
+                            ".jpg", cv2.resize(crop, (112, 112)), [cv2.IMWRITE_JPEG_QUALITY, 85]
+                        )
+                        if ok:
+                            face_jpeg = encoded.tobytes()
             entities[person["id"]] = {
+                "face_jpeg": face_jpeg,
+                "face_preview_at": analysis["at"],
+                "face_preview_kind": preview_kind,
                 "box": box,
-                "door_track_id": "door-" + uuid4().hex,
+                "door_track_id": (
+                    self.door_model_ids[person["id"]][0]
+                    if person["id"] > 0
+                    and person["id"] in self.door_model_ids
+                    and 0
+                    <= (self.history[-1][0] if self.history else analysis["at"])
+                    - self.door_model_ids[person["id"]][1]
+                    <= 2.5
+                    and self.door_model_ids[person["id"]][2] in (None, label.get("employee_id"))
+                    else "door-" + uuid4().hex
+                ),
                 "person_detected": person.get("person_detected", True),
                 "source_box": np.asarray(person["box"], dtype=float),
                 "source_face": np.asarray(person["face_box"], dtype=float)
@@ -85,7 +135,6 @@ class PreviewTracker:
                 "face_points": self._points(gray, face, face=True) if face is not None else None,
                 "label": label,
                 "face_tracked_at": analysis["at"],
-                "face_validated_at": analysis["at"],
                 "body_tracked_at": analysis["at"],
                 "detected_at": analysis["at"],
                 "carried": False,
@@ -241,6 +290,7 @@ class PreviewTracker:
                     entity["head_velocity"] = (
                         0.5 * entity["head_velocity"] + 0.5 * relative_velocity
                     )
+                    entity["prediction_velocity"] = (new_face[:2] - old_face[:2]) / max(dt, 0.001)
                     entity["face"] = new_face
                     entity["face_tracked_at"] = at
                     entity["geometry_state"] = "HEAD_TRACKED"
@@ -250,6 +300,12 @@ class PreviewTracker:
                     predicted[:, 2] += np.clip(entity["head_velocity"] * dt, -4, 4)
                     entity["head_velocity"] *= 0.75
                     entity["face"] = self._project_box(entity["face"], predicted, width, height)
+                    entity["geometry_state"] = "PREDICTED_HEAD"
+                elif entity["label"].get("locked") and 0 <= at - entity["face_tracked_at"] <= 1.5:
+                    velocity = entity.get("prediction_velocity", np.zeros(2)) * 0.8
+                    entity["prediction_velocity"] = velocity
+                    delta = np.clip(velocity * dt, -4, 4)
+                    entity["face"] = entity["face"] + np.tile(delta, 2)
                     entity["geometry_state"] = "PREDICTED_HEAD"
                 else:
                     entity["face"] = None
@@ -267,7 +323,7 @@ class PreviewTracker:
             for identifier, entity in self.entities.items()
             if min(entity["box"][2:] - entity["box"][:2]) >= 8
             and at - max(entity["body_tracked_at"], entity["face_tracked_at"])
-            <= (2.0 if entity["label"].get("locked") else 0.75)
+            <= (1.5 if entity["label"].get("locked") else 0.75)
         }
         self.gray, self.at = gray, at
 
@@ -279,6 +335,112 @@ class PreviewTracker:
         return np.r_[center - size / 2, center + size / 2].clip(
             [0, 0, 0, 0], [width, height, width, height]
         )
+
+    @staticmethod
+    def _display_key(identifier, entity):
+        # Door UUIDs belong to attendance geometry, not face display confirmation.
+        return entity.get(
+            "display_key",
+            ("model", identifier) if identifier > 0 else entity.get("door_track_id", identifier),
+        )
+
+    def _carry_display_keys(self, previous, at):
+        """Transfer anonymous display-hit continuity only, never identity or door state."""
+        used = {
+            identifier for identifier in self.entities if identifier > 0 and identifier in previous
+        }
+        for identifier, entity in self.entities.items():
+            if identifier > 0 and identifier in previous:
+                entity["display_key"] = self._display_key(identifier, previous[identifier])
+                continue
+            if entity.get("face") is None:
+                continue
+            ranked = sorted(
+                (
+                    (iou(entity["face"], old["face"]), old_id, old)
+                    for old_id, old in previous.items()
+                    if old_id not in used
+                    and old.get("face") is not None
+                    and 0 <= at - old["face_tracked_at"] <= 0.25
+                ),
+                key=lambda item: item[0],
+                reverse=True,
+            )
+            if (
+                not ranked
+                or ranked[0][0] < 0.2
+                or (len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.1)
+            ):
+                continue
+            score, old_id, old = ranked[0]
+            competitors = [
+                iou(other["face"], old["face"])
+                for other_id, other in self.entities.items()
+                if other_id != identifier and other.get("face") is not None
+            ]
+            if competitors and score - max(competitors) < 0.1:
+                continue
+            entity["display_key"] = self._display_key(old_id, old)
+            used.add(old_id)
+
+    def _filter_ghost_boxes(self, labels, analysis):
+        """Display only: two detector observations, or an existing valid match.
+
+        Never changes entities, recognition, tracking or attendance evidence.
+        Polls, flow updates and same-frame recognition revisions are not hits.
+        """
+        at = analysis["at"]
+        people = {p["id"]: p for p in analysis["persons"]}
+        if at >= self.display_source_at:
+            hits = {} if at > self.display_source_at else dict(self.display_hits)
+            for identifier, person in people.items():
+                entity = self.entities.get(identifier)
+                if entity is not None and person.get("face_box") is not None:
+                    key = self._display_key(identifier, entity)
+                    hits[key] = (
+                        self.display_hits.get(key, 0) + 1
+                        if at > self.display_source_at
+                        else hits.get(key, 1)
+                    )
+            self.display_hits, self.display_source_at = hits, at
+        self.display_known.intersection_update(
+            self._display_key(identifier, entity) for identifier, entity in self.entities.items()
+        )
+        self.display_confirmed.intersection_update(
+            self._display_key(identifier, entity) for identifier, entity in self.entities.items()
+        )
+        visible = []
+        for label in labels:
+            identifier = label.get("track_id")
+            key = self._display_key(identifier, self.entities.get(identifier, {}))
+            source_label = people.get(identifier, {}).get("label", {})
+            if any(
+                item.get("employee_id") or item.get("locked") or item.get("confirmed")
+                for item in (label, source_label)
+            ):
+                self.display_known.add(key)
+            if key in self.display_known and (
+                self.min_hits < 3
+                or key in self.display_confirmed
+                or self.display_hits.get(key, 0) >= self.min_hits
+            ):
+                self.display_confirmed.add(key)
+                visible.append(label)
+                continue
+            if self.display_hits.get(key, 0) < self.min_hits:
+                continue
+            landmarks = people.get(identifier, {}).get("face_landmarks")
+            if landmarks is not None:
+                points = np.asarray(landmarks, dtype=float)
+                if points.shape != (5, 2) or not np.isfinite(points).all():
+                    continue
+                eye = points[1] - points[0]
+                down = np.array([-eye[1], eye[0]])
+                origin = points[:2].mean(axis=0)
+                if not 0 < (points[2] - origin) @ down < (points[3:].mean(axis=0) - origin) @ down:
+                    continue
+            visible.append(label)
+        return visible
 
     def render(self, frame, analysis):
         began = time.perf_counter()
@@ -316,10 +478,8 @@ class PreviewTracker:
                 for at, gray, _ in self.history:
                     if at > self.at:
                         self._advance(gray, at)
-                for person in analysis["persons"]:
-                    if person.get("face_box") is not None and person["id"] in self.entities:
-                        self.entities[person["id"]]["face_validated_at"] = timestamp
                 self._carry_door_ids(previous, timestamp)
+                self._carry_display_keys(previous, timestamp)
                 incoming = {person["id"]: person for person in analysis["persons"]}
                 # Keep current visual geometry rather than snapping back to delayed inference.
                 for identifier, entity in previous.items():
@@ -336,10 +496,14 @@ class PreviewTracker:
                                 entity["face_points"] = replacement["face_points"]
                                 entity["face_tracked_at"] = replacement["face_tracked_at"]
                                 entity["head_velocity"] = replacement["head_velocity"]
-                                if incoming[identifier].get("face_box") is not None:
-                                    entity["face_validated_at"] = timestamp
                                 entity["geometry_state"] = replacement["geometry_state"]
                             entity["detected_at"] = analysis["at"]
+                            entity["person_detected"] = incoming[identifier].get(
+                                "person_detected", True
+                            )
+                            if replacement is not None and replacement.get("face_jpeg"):
+                                for field in ("face_jpeg", "face_preview_at", "face_preview_kind"):
+                                    entity[field] = replacement[field]
                             entity["carried"] = False
                             self.entities[identifier] = entity
                     elif not any(
@@ -354,13 +518,6 @@ class PreviewTracker:
                 height, width = current.shape
                 for identifier, entity in self.entities.items():
                     label = dict(entity["label"])
-                    if (
-                        timestamp - entity.get("face_validated_at", self.analysis_at) > 2
-                        or timestamp - max(entity["body_tracked_at"], entity["face_tracked_at"])
-                        > 0.25
-                    ):
-                        entity["face"] = None
-                        entity["face_points"] = None
                     if entity["face"] is None:
                         if not label.get("locked"):
                             continue
@@ -438,12 +595,38 @@ class PreviewTracker:
             )
             self.result_key = key
             self.result = {
-                "labels": self._visible_labels(labels),
-                "people": len(self.entities) if self.entities or age <= self.max_age else -1,
+                "labels": self._visible_labels(self._filter_ghost_boxes(labels, analysis)),
+                "people": self.active_people(timestamp)
+                if self.entities or age <= self.max_age
+                else -1,
                 "analysis_age_ms": round(age * 1000),
                 "tracking_ms": round((time.perf_counter() - began) * 1000, 1),
             }
             return self.result
+
+    def active_people(self, at):
+        """Count recent observed bodies, not face-only or indefinitely carried entities."""
+        candidates = [
+            entity
+            for entity in self.entities.values()
+            if entity.get("person_detected", True)
+            and 0 <= at - entity["body_tracked_at"] <= 0.25
+            and 0 <= at - entity["detected_at"] <= 2
+        ]
+        kept = []
+        for entity in sorted(candidates, key=lambda e: e["detected_at"], reverse=True):
+            duplicate = False
+            for other in kept:
+                # Distinct faces can belong to overlapping people in crowded rooms.
+                faces = entity.get("face"), other.get("face")
+                if all(face is not None for face in faces) and iou(*faces) < 0.1:
+                    continue
+                if iou(entity["box"], other["box"]) > 0.45:
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append(entity)
+        return len(kept)
 
     def _visible_labels(self, labels):
         """Face-level suppression for presentation only. Never merge tracking state."""
@@ -562,14 +745,41 @@ class PreviewTracker:
                 x1, y1, x2, y2 = entity["box"]
                 label = entity["label"]
                 proof = label.get("attendance_proof", {})
+                if (
+                    identifier > 0
+                    and 0 <= at - entity["body_tracked_at"] <= 0.25
+                    and entity.get("person_detected", True)
+                ):
+                    self.door_model_ids[identifier] = (
+                        entity.get("door_track_id", str(identifier)),
+                        entity["body_tracked_at"],
+                        label.get("employee_id"),
+                    )
+                # Stable upper/lower torso compromise; never infer hidden feet.
+                anchor_y = y1 + (y2 - y1) * 0.55
+                if entity.get("face") is not None:
+                    fx1, fy1, fx2, fy2 = entity["face"]
+                    anchor_y = np.clip(
+                        (fy1 + fy2) / 2 + 1.5 * (fy2 - fy1),
+                        y1 + (y2 - y1) * 0.35,
+                        y1 + (y2 - y1) * 0.65,
+                    )
                 observations.append(
                     {
                         "track_id": entity.get("door_track_id", str(identifier)),
                         "visual_track_id": identifier,
+                        "employee_name": label.get("name") if label.get("employee_id") else None,
+                        "face_jpeg": entity.get("face_jpeg"),
+                        "face_preview_at": entity.get("face_preview_at", -1e9),
+                        "face_preview_kind": entity.get("face_preview_kind"),
                         "identity_reliable": proof.get("association_reliable", True),
+                        "face_lock_employee_id": proof.get("face_lock_employee_id"),
+                        "face_verified_at": proof.get("face_verified_at", -1e9),
+                        "body_box": [float(x1 / w), float(y1 / h), float(x2 / w), float(y2 / h)],
                         "confidence": label.get("score"),
                         "foot": [float((x1 + x2) / 2 / w), float(y2 / h)],
                         "torso": [float((x1 + x2) / 2 / w), float((y1 + y2) / 2 / h)],
+                        "adaptive": [float((x1 + x2) / 2 / w), float(anchor_y / h)],
                         "employee_id": label.get("employee_id") if label.get("locked") else None,
                         "reliable": bool(
                             0 <= at - entity["body_tracked_at"] <= 0.25
@@ -582,4 +792,7 @@ class PreviewTracker:
                         "needs_reverification": proof.get("needs_reverification", True),
                     }
                 )
+            self.door_model_ids = {
+                key: value for key, value in self.door_model_ids.items() if at - value[1] <= 2.5
+            }
             return observations

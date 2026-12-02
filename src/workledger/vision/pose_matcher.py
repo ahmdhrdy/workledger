@@ -12,6 +12,7 @@ class PoseAdaptiveMatcher:
         frontal_margin=0.08,
         side_threshold=0.36,
         side_margin=0.06,
+        masked_threshold=0.33,
     ):
         self.ids = np.asarray(ids, dtype=str)
         self.employee_ids = frozenset(self.ids.tolist())
@@ -23,10 +24,11 @@ class PoseAdaptiveMatcher:
             if np.any(norms < 1e-8):
                 raise ValueError("Gallery contains an empty embedding")
             self.matrix = self.matrix / norms
+        self.masked_threshold = masked_threshold
         self.frontal_threshold, self.frontal_margin = frontal_threshold, frontal_margin
         self.side_threshold, self.side_margin = side_threshold, side_margin
 
-    def match(self, embedding, yaw_ratio):
+    def match(self, embedding, yaw_ratio, masked=False):
         vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
         norm = np.linalg.norm(vector)
         if vector.shape != (512,) or not np.isfinite(norm) or norm < 1e-8:
@@ -48,4 +50,6 @@ class PoseAdaptiveMatcher:
             if yaw_ratio >= 0.5
             else (self.side_threshold, self.side_margin)
         )
+        if masked:
+            threshold, margin = self.masked_threshold, 0.06
         return (str(employee) if best >= threshold and gap >= margin else None), best, gap

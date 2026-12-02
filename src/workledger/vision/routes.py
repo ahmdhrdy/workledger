@@ -15,7 +15,7 @@ from fastapi import Depends, File, Form, HTTPException, Request, Response, Uploa
 from pydantic import Field, SecretStr, field_validator, model_validator
 from sqlalchemy import select
 
-from workledger.models import Camera, Employee, EventReview, SourceEvent, now
+from workledger.models import Camera, DoorCrossing, Employee, EventReview, SourceEvent, now
 from workledger.schemas import EmployeeInput, Strict
 from workledger.security import require_role
 
@@ -162,7 +162,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
     def status(runtime=Depends(local), user=Depends(current_user)):
         return {
             "tracking_policy": {
-                "confirmation_votes": settings.confirmation_frames,
+                "confirmation_votes": settings.identity_lock_votes,
                 "lost_seconds": settings.track_lost_seconds,
                 "recovery_seconds": settings.recovery_seconds,
                 "verification_seconds": settings.face_verify_seconds,
@@ -192,13 +192,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                 "YOLOX-Nano person detector",
                 "OpenVINO body re-identification",
             ],
-            "providers": getattr(runtime.model, "provider_info", {}),
-            "device": "CoreML / CPU fallback"
-            if any(
-                "CoreMLExecutionProvider" in info["registered"]
-                for info in getattr(runtime.model, "provider_info", {}).values()
-            )
-            else "CPU",
+            "device": "CPU",
             "inference_threads": settings.inference_threads,
             "inference_fps_limit": settings.inference_fps,
             "portal_fps_limit": settings.portal_inference_fps,
@@ -209,6 +203,9 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
             "face_blur_min": settings.face_blur_min,
             "face_margin": settings.face_margin,
             "confirmation_frames": settings.confirmation_frames,
+            "identity_lock_votes": settings.identity_lock_votes,
+            "preview_min_hits": settings.preview_min_hits,
+            "masked_face_threshold": settings.masked_face_threshold,
             "anti_spoofing": False,
             "masked_face_accuracy": "Requires site validation; no guarantee",
             "body_matching": "Tentative presence only; not accepted for attendance",
@@ -374,7 +371,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
         with runtime.lock:
             preview = runtime.preview_trackers.get(identifier)
             if preview is None:
-                preview = PreviewTracker()
+                preview = PreviewTracker(min_hits=settings.preview_min_hits)
                 runtime.preview_trackers[identifier] = preview
         # A running preview worker publishes an immutable frame/geometry pair.
         # HTTP never waits for optical flow or replay of delayed detections.
@@ -431,6 +428,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                                         "reliable": o["reliable"],
                                         "foot": o["foot"],
                                         "torso": o["torso"],
+                                        "adaptive": o.get("adaptive", o["torso"]),
                                     }
                                     for o in observations
                                 ]
@@ -921,6 +919,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
             if business_date(event.occurred_at, site.timezone, site.shift_start) != day:
                 continue
             review = db.get(EventReview, event.id)
+            crossing = db.get(DoorCrossing, event.id)
             camera = db.get(Camera, event.camera_id)
             results.append(
                 {
@@ -931,7 +930,11 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                     "occurred_at": event.occurred_at,
                     "employee_id": review.employee_id if review else None,
                     "outcome": review.outcome if review else "pending",
-                    "reason": review.reason if review else "",
+                    "reason": review.reason
+                    if review
+                    else crossing.details.get("reason", "")
+                    if crossing
+                    else "",
                     "visitor_name": review.visitor_name if review else "",
                 }
             )

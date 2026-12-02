@@ -124,7 +124,8 @@ def test_turnback_skipped_transition_and_gap_do_not_create_events():
     engine = DoorCrossingEngine()
     cfg = config()
     assert feed(engine, cfg, [0.15, 0.15, 0.45, 0.45, 0.15, 0.15]) == []
-    assert feed(DoorCrossingEngine(), cfg, [0.15, 0.15, 0.75, 0.75]) == []
+    interpolated = feed(DoorCrossingEngine(), cfg, [0.15, 0.15, 0.75, 0.75])
+    assert len(interpolated) == 1 and interpolated[0]["timestamp_precision"] == "interpolated"
     engine = DoorCrossingEngine()
     feed(engine, cfg, [0.15, 0.15, 0.45, 0.45])
     assert feed(engine, cfg, [0.75, 0.75], start=5) == []
@@ -188,7 +189,8 @@ def test_geometry_is_normalized_and_not_created_automatically():
 def door_client(tmp_path):
     app = create_app(
         Settings(
-            database_url="sqlite:///:memory:",
+            # Separate reader/writer connections, as in the deployed SQLite app.
+            database_url=f"sqlite:///{tmp_path / 'business.db'}",
             mode="test",
             local_ai=True,
             local_data_dir=str(tmp_path / "vault"),

@@ -81,6 +81,7 @@ class Tracker:
             getattr(settings, "identity_vote_seconds", 8.0),
             getattr(settings, "identity_switch_score", 0.65),
             getattr(settings, "identity_switch_margin", 0.15),
+            lock_votes=getattr(settings, "identity_lock_votes", 1),
         )
 
     def associate(self, people, at, appearance=None, hints=None):
@@ -124,6 +125,23 @@ class Tracker:
                 size = max(np.linalg.norm(old[2:] - old[:2]), 1)
                 distance = np.linalg.norm(center - (old[:2] + old[2:]) / 2) / size
                 overlap = iou(box, old)
+                old_face = track.latest.get("face_box")
+                new_face = person.get("face_box")
+                if (
+                    track.is_locked
+                    and not person.get("person_detected")
+                    and old_face is not None
+                    and new_face is not None
+                    and 0 <= at - track.seen <= 1.5
+                ):
+                    old_face, new_face = np.asarray(old_face), np.asarray(new_face)
+                    face_distance = np.linalg.norm(
+                        (old_face[:2] + old_face[2:] - new_face[:2] - new_face[2:]) / 2
+                    )
+                    face_width = max(old_face[2] - old_face[0], 1)
+                    if face_distance <= 1.2 * face_width:
+                        cost[i, j] = 0.15 + 0.3 * face_distance / (1.2 * face_width)
+                        continue
                 if overlap < 0.05 and distance > 0.65:
                     cost[i, j] = 10
                     continue

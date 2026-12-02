@@ -66,6 +66,7 @@ class GalleryIndex:
                 self.settings.face_margin,
                 self.settings.side_face_threshold,
                 self.settings.side_face_margin,
+                masked_threshold=self.settings.masked_face_threshold,
             )
             if self.settings.gallery_backend == "pgvector":
                 if self.factory is None:

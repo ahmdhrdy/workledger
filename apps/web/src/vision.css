@@ -826,3 +826,101 @@
     padding: 12px;
   }
 }
+
+/* Doorway monitoring is independent of the preview and zone-editor dialogs. */
+.doorway-monitor {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+.doorway-monitor-controls {
+  padding: 24px;
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.doorway-monitor-controls h2,
+.doorway-monitor-controls p {
+  margin: 0;
+}
+.doorway-monitor-controls label {
+  display: grid;
+  gap: 8px;
+  max-width: 420px;
+}
+.doorway-monitor-controls select {
+  width: 100%;
+  min-height: 44px;
+}
+.doorway-monitor-controls > button {
+  justify-self: start;
+}
+.doorway-monitor .door-table-scroll {
+  max-width: 100%;
+}
+
+.door-history-table .door-face {
+  width: 80px;
+  display: grid;
+  gap: 4px;
+}
+.door-face img {
+  object-fit: cover;
+  border-radius: 8px;
+  background: #f0f3ee;
+}
+.door-face-missing {
+  width: 72px;
+  height: 72px;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  background: #f0f3ee;
+  color: #69796f;
+  border-radius: 8px;
+  font-size: 11px;
+}
+.door-face-flip {
+  border: 0;
+  background: transparent;
+  color: #237451;
+  padding: 2px 0;
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+.door-history-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 18px;
+}
+.door-history-pagination > span {
+  margin-right: auto;
+  color: #69796f;
+  font-size: 12px;
+}
+.door-history-table td {
+  vertical-align: middle;
+}
+.door-troubleshooting summary {
+  cursor: pointer;
+  color: #526655;
+  padding: 12px 0;
+}
+
+.preview-marker-toggle {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 5;
+  background: rgba(15, 35, 25, 0.85);
+  color: white;
+  border-radius: 6px;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}

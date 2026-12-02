@@ -1,7 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { api } from "./api";
-import DoorwayTimeLogs from "./DoorwayTimeLogs";
 
 type Role = "a" | "transition" | "b";
 type Point = [number, number];
@@ -12,7 +11,9 @@ type DoorConfig = {
   active: boolean;
   zones: Polygon[];
   entry_forward: boolean;
-  anchor: "foot" | "torso";
+  mode: "single" | "directional";
+  single_direction: "camera" | "entry" | "exit" | "alternate";
+  anchor: "foot" | "torso" | "adaptive";
   inertia: number;
   stable_ms: number;
   max_gap_ms: number;
@@ -26,6 +27,7 @@ type Anchor = {
   reliable: boolean;
   foot?: Point;
   torso?: Point;
+  adaptive?: Point;
 };
 const roles: Role[] = ["a", "transition", "b"];
 const roleNames = {
@@ -58,9 +60,11 @@ export default function DoorZoneEditor({
     version: 0,
     name: "",
     active: true,
-    zones: emptyZones(),
+    zones: [emptyZones()[0]],
+    mode: "single",
+    single_direction: "camera",
     entry_forward: true,
-    anchor: "foot",
+    anchor: "adaptive",
     inertia: 2,
     stable_ms: 100,
     max_gap_ms: 750,
@@ -85,6 +89,9 @@ export default function DoorZoneEditor({
   const [status, setStatus] = useState<{
     applied_version: number | null;
     writer_error?: string | null;
+    writer_running?: boolean;
+    retry_count?: number;
+    pending_writes?: number;
     camera_running?: boolean;
     active?: boolean;
     camera_role?: string;
@@ -97,6 +104,7 @@ export default function DoorZoneEditor({
       zone?: string;
       point?: Point;
       verification?: string;
+      path_reset?: string;
     }[];
   }>({ applied_version: null });
   const [statusError, setStatusError] = useState("");
@@ -105,7 +113,10 @@ export default function DoorZoneEditor({
     null,
   );
   const arrow = `door-${useId().replace(/:/g, "")}`;
-  const current = config.zones.find((z) => z.role === selected)!;
+  const activeRoles =
+    config.mode === "single" ? config.zones.map((z) => z.role) : roles;
+  const current =
+    config.zones.find((z) => z.role === selected) || config.zones[0];
   const anchorPoint = (anchor: Anchor) => anchor[config.anchor] || anchor.point;
   useEffect(() => {
     let cancelled = false;
@@ -113,8 +124,13 @@ export default function DoorZoneEditor({
       .then((data) => {
         if (cancelled) return;
         const next = data.version
-          ? data
-          : { ...config, version: 0, zones: emptyZones() };
+          ? {
+              ...data,
+              mode: data.mode || ("directional" as const),
+              single_direction: data.single_direction || ("camera" as const),
+              anchor: "adaptive" as const,
+            }
+          : { ...config, version: 0, zones: [emptyZones()[0]] };
         saved.current = next;
         setConfig(next);
         setClosed({
@@ -274,15 +290,21 @@ export default function DoorZoneEditor({
     setBusy(true);
     setError("");
     try {
-      if (!roles.every((role) => closed[role]))
-        throw new Error("Draw and close all three polygons first.");
+      if (!activeRoles.every((role) => closed[role]))
+        throw new Error(
+          config.mode === "single"
+            ? "Draw and close a doorway polygon first."
+            : "Draw and close all three polygons first.",
+        );
       const body = {
         expected_version: config.version,
         name: config.name,
         active: config.active,
         zones: config.zones,
+        mode: config.mode,
+        single_direction: config.single_direction,
         entry_forward: config.entry_forward,
-        anchor: config.anchor,
+        anchor: "adaptive",
         inertia: config.inertia,
         stable_ms: config.stable_ms,
         max_gap_ms: config.max_gap_ms,
@@ -322,18 +344,86 @@ export default function DoorZoneEditor({
     <div className="door-workspace">
       <div className="modal-form door-editor-controls">
         <p>
-          Draw A, Transition and B on this camera image. Click the first corner
-          to close each polygon. Drag a corner to adjust it, or drag a closed
-          polygon to move it. No zones exist until you draw and save them.
+          {config.mode === "single"
+            ? "Draw one doorway area."
+            : "Draw A, Transition and B."}{" "}
+          Click the first corner to close each polygon. Drag a corner to adjust
+          it, or drag a closed polygon to move it. No zones exist until you draw
+          and save them.
         </p>
+        <div className="form-grid">
+          <label className="field">
+            Trigger mode
+            <select
+              value={config.mode}
+              onChange={(e) => {
+                const mode = e.target.value as DoorConfig["mode"];
+                const zones =
+                  mode === "single"
+                    ? [{ ...current, role: "a" as Role }]
+                    : roles.map(
+                        (role) =>
+                          config.zones.find((z) => z.role === role) || {
+                            role,
+                            name: "",
+                            points: [],
+                          },
+                      );
+                setConfig({ ...config, mode, zones });
+                setSelected("a");
+                setClosed({
+                  a: mode === "single" ? closed[selected] : closed.a,
+                  transition: false,
+                  b: false,
+                });
+              }}
+            >
+              <option value="single">Single-zone arrival (recommended)</option>
+              <option value="directional">3-zone directional traversal</option>
+            </select>
+          </label>
+          {config.mode === "single" && (
+            <label className="field">
+              Arrival direction rule
+              <select
+                value={config.single_direction}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    single_direction: e.target
+                      .value as DoorConfig["single_direction"],
+                  })
+                }
+              >
+                <option value="camera">
+                  Use camera designation (Entry camera = IN)
+                </option>
+                <option value="entry">Always ENTRY (IN)</option>
+                <option value="exit">Always EXIT (OUT)</option>
+                <option value="alternate">
+                  Alternate IN / OUT per employee (inferred)
+                </option>
+              </select>
+            </label>
+          )}
+        </div>
+        {config.single_direction === "alternate" &&
+          config.mode === "single" && (
+            <p className="note amber">
+              Alternation assumes every visit is observed. A single area cannot
+              measure direction; a missed visit can reverse the inferred state.
+              Use fixed IN/OUT cameras or 3-zone traversal for measured
+              direction.
+            </p>
+          )}
         <div className="zone-actions">
-          {roles.map((role) => (
+          {activeRoles.map((role) => (
             <button
               key={role}
               className={`button ${selected === role ? "" : "secondary"}`}
               onClick={() => setSelected(role)}
             >
-              {roleNames[role]}
+              {config.mode === "single" ? "Doorway area" : roleNames[role]}
             </button>
           ))}
         </div>
@@ -413,7 +503,7 @@ export default function DoorZoneEditor({
                 )}
               </g>
             ))}
-            {sequence.every(Boolean) && (
+            {config.mode === "directional" && sequence.every(Boolean) && (
               <polyline
                 points={sequence
                   .map((p) => `${p![0] * 1000},${p![1] * 1000}`)
@@ -529,23 +619,11 @@ export default function DoorZoneEditor({
               }
             />
           </label>
-          <label className="field">
-            Anchor
-            <select
-              value={config.anchor}
-              onChange={(e) =>
-                setConfig({
-                  ...config,
-                  anchor: e.target.value as "foot" | "torso",
-                })
-              }
-            >
-              <option value="foot">Bottom-center / foot</option>
-              <option value="torso">
-                Torso center — draw zones for this height
-              </option>
-            </select>
-          </label>
+          <p>
+            Automatic body anchor: the marker follows the torso rather than
+            guessing hidden feet. Draw the zone around its visible path. Saving
+            adopts this anchor for existing zones too.
+          </p>
           <label>
             <input
               type="checkbox"
@@ -557,20 +635,34 @@ export default function DoorZoneEditor({
             Enable automatic door attendance
           </label>
         </div>
-        <button
-          className="button secondary"
-          onClick={() =>
-            setConfig({ ...config, entry_forward: !config.entry_forward })
-          }
-        >
-          Flip entry/exit direction
-        </button>
-        <p>
-          ENTRY:{" "}
-          {config.entry_forward ? "A → Transition → B" : "B → Transition → A"}.
-          EXIT: reverse sequence. Every verified trip is logged; daily
-          attendance uses first ENTRY and last EXIT.
-        </p>
+        {config.mode === "directional" && (
+          <>
+            <button
+              className="button secondary"
+              onClick={() =>
+                setConfig({ ...config, entry_forward: !config.entry_forward })
+              }
+            >
+              Flip entry/exit direction
+            </button>
+            <p>
+              ENTRY:{" "}
+              {config.entry_forward
+                ? "A → Transition → B"
+                : "B → Transition → A"}
+              . EXIT: reverse sequence. Every verified trip is logged; daily
+              attendance uses first ENTRY and last EXIT.
+            </p>
+          </>
+        )}
+        {config.mode === "single" && (
+          <p>
+            One event on each stable arrival. Remaining inside does not repeat
+            it. Leave the area before another visit; cooldown also suppresses
+            duplicates. Direction comes from the rule above, not measured
+            travel.
+          </p>
+        )}
         <details>
           <summary>Selected polygon coordinates (0–1)</summary>
           {current.points.map((point, index) => (
@@ -698,9 +790,8 @@ export default function DoorZoneEditor({
             {status.active ? "enabled" : "disabled / not saved"}
           </p>
           <p>
-            Anchor: {config.anchor}. Draw polygons around the selected marker's
-            path, not around the face box. For body-height polygons, select
-            torso and save.
+            Automatic body anchor. Draw polygons around the marker's path, not
+            the face box. Existing saved geometry only changes when you save.
           </p>
           {!status.last_processed_at && (
             <p role="status">
@@ -716,6 +807,18 @@ export default function DoorZoneEditor({
                 Check camera decoding and backend worker status.
               </p>
             )}
+          {status.writer_running === false && (
+            <p role="alert">
+              Door event writer is not running. Restart the updated API and
+              inspect backend logs.
+            </p>
+          )}
+          {!!status.pending_writes && (
+            <p role="status">
+              Queued writes: {status.pending_writes} · retries:{" "}
+              {status.retry_count || 0}
+            </p>
+          )}
           {status.visual_tracking_error && (
             <p role="alert">
               Visual tracking failed; reliable crossing anchors are unavailable.
@@ -747,7 +850,10 @@ export default function DoorZoneEditor({
                         ? track.point.map((v) => v.toFixed(3)).join(", ")
                         : "—"}
                     </td>
-                    <td>{track.reason.replaceAll("_", " ")}</td>
+                    <td>
+                      {track.reason.replaceAll("_", " ")}
+                      {track.path_reset && <small>{track.path_reset}</small>}
+                    </td>
                     <td>{(track.verification || "—").replaceAll("_", " ")}</td>
                   </tr>
                 ))}
@@ -756,7 +862,6 @@ export default function DoorZoneEditor({
           </div>
         </section>
       </div>
-      <DoorwayTimeLogs camera={camera} />
     </div>
   );
 }

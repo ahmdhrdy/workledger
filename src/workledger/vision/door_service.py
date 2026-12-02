@@ -4,13 +4,23 @@ import copy
 import logging
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from datetime import time as day_time
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
-from workledger.domain import digest
-from workledger.models import CameraDoorZone, DoorCrossing, Employee, SourceEvent
+from workledger.domain import business_date, digest
+from workledger.models import (
+    Camera,
+    CameraDoorZone,
+    DoorCrossing,
+    Employee,
+    EventReview,
+    Site,
+    SourceEvent,
+)
 
 from .door_crossing import DoorCrossingEngine
 
@@ -18,25 +28,31 @@ logger = logging.getLogger("uvicorn.error.workledger.door.storage")
 
 
 class DoorZoneService:
-    def __init__(self, factory):
+    def __init__(self, factory, store=None):
         self.factory = factory
+        self.store = store
+        self.face_previews = {}
         self.lock = threading.RLock()
         self.configs = {}
         self.applied = {}
         self.engine = DoorCrossingEngine()
         self.outbox = {}
         self.error = None
+        self.retry_counts = {}
+        self.last_failed_event = None
+        self.heartbeat = None
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, name="door-event-writer", daemon=True)
         self.boot = str(uuid4())
         self.sequence = 0
 
     @staticmethod
-    def snapshot(row):
+    def snapshot(row, camera_role="entry"):
         return {
             **copy.deepcopy(row.config),
             "id": row.id,
             "camera_id": row.camera_id,
+            "camera_role": camera_role,
             "company_id": row.company_id,
             "site_id": row.site_id,
             "version": row.version,
@@ -53,7 +69,7 @@ class DoorZoneService:
     def refresh(self):
         with self.factory() as db:
             rows = db.scalars(select(CameraDoorZone)).all()
-            snapshots = [self.snapshot(row) for row in rows]
+            snapshots = [self.snapshot(row, db.get(Camera, row.camera_id).role) for row in rows]
         for config in snapshots:
             self.install(config)
 
@@ -68,6 +84,8 @@ class DoorZoneService:
                 "saved_version": config["version"] if config else 0,
                 "active": bool(config and config.get("active")),
                 "anchor": config.get("anchor") if config else None,
+                "mode": config.get("mode", "directional") if config else None,
+                "single_direction": config.get("single_direction", "camera") if config else None,
                 "last_processed_at": self.engine.diagnostics.get(camera, {}).get("at"),
                 "last_processed_age_ms": round(
                     max(0, time.time() - self.engine.diagnostics[camera]["at"]) * 1000
@@ -82,6 +100,10 @@ class DoorZoneService:
                 "reason_counts": dict(self.engine.diagnostics.get(camera, {}).get("counts", {})),
                 "applied_version": self.applied.get(camera),
                 "writer_error": self.error,
+                "writer_running": self.thread.is_alive(),
+                "writer_heartbeat": self.heartbeat,
+                "retry_count": sum(self.retry_counts.values()),
+                "last_failed_event": self.last_failed_event,
                 "pending_writes": sum(e["camera_id"] == camera for e in self.outbox.values()),
             }
 
@@ -92,12 +114,44 @@ class DoorZoneService:
                 return
             if len(self.outbox) >= 4096:
                 self.error = "Crossing persistence backlog full; doorway processing paused"
+                logger.error(
+                    "Door crossing backlog full camera=%s queued=%s", camera, len(self.outbox)
+                )
                 return
+            for observation in observations:
+                if (
+                    observation.get("face_jpeg")
+                    and 0 <= at - observation.get("face_preview_at", -1e9) <= 5
+                ):
+                    self.face_previews[(camera, str(observation["track_id"]))] = (
+                        observation["face_preview_at"],
+                        observation["face_jpeg"],
+                        observation.get("face_preview_kind", "cropped"),
+                        observation.get("employee_id"),
+                    )
+            self.face_previews = {
+                key: value for key, value in self.face_previews.items() if at - value[0] <= 5
+            }
             events = self.engine.observe(camera, config, observations, at)
+            for observation in observations:
+                diagnostic = (
+                    self.engine.diagnostics.get(camera, {})
+                    .get("tracks", {})
+                    .get(str(observation["track_id"]))
+                )
+                if diagnostic is not None:
+                    diagnostic["employee_name"] = observation.get("employee_name")
             self.applied[camera] = config["version"]
             self.engine.diagnostics.setdefault(camera, {})["at"] = at
             for event in events:
-                self.outbox[event["id"]] = event
+                preview = self.face_previews.get((camera, event["track_id"]))
+                if preview and preview[3] in (None, event.get("employee_id")):
+                    event["face_jpeg"] = preview[1]
+                    event["face_preview_kind"] = preview[2]
+                    event["face_preview_at"] = preview[0]
+                # Confirmation/expiry updates must not discard the original crop.
+                previous = self.outbox.get(event["id"], {})
+                self.outbox[event["id"]] = {**previous, **event}
                 logger.info(
                     "Door crossing camera=%s track=%s direction=%s status=%s reason=%s",
                     camera,
@@ -108,17 +162,113 @@ class DoorZoneService:
                 )
 
     def persist(self, event):
+        event = dict(event)
+        jpeg = event.pop("face_jpeg", None)
         with self.factory() as db:
+            zone = db.get(CameraDoorZone, event["zone_id"])
+            camera = db.get(Camera, event["camera_id"])
+            if (
+                zone is None
+                or camera is None
+                or zone.camera_id != camera.id
+                or zone.company_id != event["company_id"]
+                or zone.site_id != event["site_id"]
+                or camera.company_id != zone.company_id
+                or camera.site_id != zone.site_id
+            ):
+                raise ValueError("Door crossing has invalid camera/zone/company/site scope")
             row = db.scalar(
                 select(DoorCrossing).where(DoorCrossing.id == event["id"]).with_for_update()
             )
-            if row is not None and row.status in {"confirmed", "review"}:
+            if row is not None and (
+                row.status == "confirmed"
+                or row.status == "review"
+                and row.source_event_id is not None
+            ):
                 return
+            if row is not None and row.status == "review":
+                event = {
+                    **event,
+                    "status": "review",
+                    "reason": row.details.get("reason", "Identity review required"),
+                }
+            if (
+                event.get("direction_rule") == "alternate"
+                and event["status"] == "confirmed"
+                and event.get("employee_id")
+            ):
+                site = db.get(Site, event["site_id"])
+                moment = datetime.fromtimestamp(event["occurred_at"], UTC)
+                day = business_date(moment, site.timezone, site.shift_start)
+                begin = datetime.combine(
+                    day, day_time.fromisoformat(site.shift_start), ZoneInfo(site.timezone)
+                ) - timedelta(hours=4)
+                previous = db.scalar(
+                    select(SourceEvent)
+                    .outerjoin(EventReview, EventReview.event_id == SourceEvent.id)
+                    .where(
+                        SourceEvent.company_id == event["company_id"],
+                        SourceEvent.site_id == event["site_id"],
+                        SourceEvent.occurred_at >= begin,
+                        SourceEvent.occurred_at <= moment,
+                        SourceEvent.id != event["id"],
+                        SourceEvent.kind.in_(["entry", "exit"]),
+                        or_(
+                            and_(
+                                EventReview.event_id.is_(None),
+                                SourceEvent.identity_status == "confirmed",
+                                SourceEvent.employee_id == event["employee_id"],
+                            ),
+                            and_(
+                                EventReview.outcome == "assigned",
+                                EventReview.employee_id == event["employee_id"],
+                            ),
+                        ),
+                    )
+                    .order_by(SourceEvent.occurred_at.desc(), SourceEvent.id.desc())
+                    .limit(1)
+                )
+                event["kind"] = "exit" if previous and previous.kind == "entry" else "entry"
             details = {
                 key: value
                 for key, value in event.items()
-                if key in {"reason", "deadline", "anchor", "confidence", "door_name"}
+                if key
+                in {
+                    "reason",
+                    "trigger_mode",
+                    "direction_rule",
+                    "deadline",
+                    "anchor",
+                    "confidence",
+                    "door_name",
+                    "timestamp_precision",
+                    "interpolation_bounds",
+                    "face_preview_kind",
+                    "face_preview_at",
+                }
             }
+            if row is not None:
+                for key in ("has_face_preview", "face_preview_kind", "face_preview_at"):
+                    if key in row.details:
+                        details.setdefault(key, row.details[key])
+            if jpeg and self.store is not None:
+                try:
+                    self.store.put_evidence(
+                        event["id"],
+                        event["company_id"],
+                        event["camera_id"],
+                        event["occurred_at"],
+                        jpeg,
+                    )
+                    details["has_face_preview"] = True
+                except Exception as error:
+                    # A failed optional image must never suppress an attendance event.
+                    details["face_preview_error"] = "Image storage unavailable"
+                    logger.warning(
+                        "Door face snapshot failed crossing=%s error_type=%s",
+                        event["id"],
+                        type(error).__name__,
+                    )
             employee = (
                 db.scalar(
                     select(Employee).where(
@@ -148,6 +298,7 @@ class DoorZoneService:
                 )
                 db.add(row)
             row.status, row.details = event["status"], details
+            row.kind = event["kind"]
             row.employee_id = safe_employee
             if row.status == "confirmed":
                 if employee is None or not employee.active or employee.sample:
@@ -179,6 +330,28 @@ class DoorZoneService:
                         )
                         db.flush()
                     row.source_event_id = event["id"]
+            if row.status == "review" and row.source_event_id is None:
+                if db.get(SourceEvent, event["id"]) is None:
+                    self.sequence += 1
+                    db.add(
+                        SourceEvent(
+                            id=event["id"],
+                            company_id=row.company_id,
+                            site_id=row.site_id,
+                            agent_id=None,
+                            camera_id=row.camera_id,
+                            employee_id=None,
+                            kind=row.kind,
+                            identity_status="unknown",
+                            occurred_at=row.occurred_at,
+                            boot_id=self.boot,
+                            sequence=self.sequence,
+                            fingerprint=digest(event),
+                            simulated=False,
+                        )
+                    )
+                    db.flush()
+                row.source_event_id = event["id"]
             db.commit()
             logger.info(
                 "Door crossing persisted camera=%s crossing=%s status=%s",
@@ -188,44 +361,108 @@ class DoorZoneService:
             )
 
     def expire_pending(self):
+        with self.lock:
+            confirming = {
+                key for key, event in self.outbox.items() if event["status"] == "confirmed"
+            }
+        expired = []
         with self.factory() as db:
             rows = db.scalars(
-                select(DoorCrossing).where(DoorCrossing.status == "pending").limit(500)
+                select(DoorCrossing)
+                .where(
+                    or_(
+                        DoorCrossing.status == "pending",
+                        (DoorCrossing.status == "review") & DoorCrossing.source_event_id.is_(None),
+                    )
+                )
+                .limit(500)
             ).all()
             for row in rows:
-                if row.details.get("deadline", float("inf")) < time.time():
-                    row.status = "review"
-                    row.details = {**row.details, "reason": "Verification window expired"}
-            db.commit()
+                if row.status == "review" or (
+                    row.id not in confirming
+                    and row.details.get("deadline", float("inf")) < time.time()
+                ):
+                    expired.append(
+                        {
+                            "id": row.id,
+                            "zone_id": row.zone_id,
+                            "zone_version": row.zone_version,
+                            "camera_id": row.camera_id,
+                            "company_id": row.company_id,
+                            "site_id": row.site_id,
+                            "track_id": row.track_id,
+                            "employee_id": row.employee_id,
+                            "kind": row.kind,
+                            "occurred_at": row.occurred_at.timestamp(),
+                            **row.details,
+                            "status": "review",
+                            "reason": "Verification window expired",
+                        }
+                    )
+        for event in expired:
+            self.persist(event)
 
     def start(self):
-        self.refresh()
-        self.thread.start()
+        try:
+            self.refresh()
+        except Exception as error:
+            self.error = "Door configuration storage unavailable; writer will retry"
+            logger.error("Door configuration startup failed error_type=%s", type(error).__name__)
+        if not self.thread.is_alive():
+            self.thread.start()
 
     def shutdown(self):
         self.stop.set()
         if self.thread.is_alive():
             self.thread.join(timeout=4)
+        if self.outbox:
+            logger.error(
+                "Door writer stopped with uncommitted crossings count=%s", len(self.outbox)
+            )
 
     def run(self):
         polled = 0
         while not self.stop.is_set() or self.outbox:
-            try:
-                if not self.stop.is_set() and time.monotonic() - polled > 1:
-                    self.refresh()
-                    self.expire_pending()
-                    polled = time.monotonic()
-                with self.lock:
-                    batch = list(self.outbox.items())[:64]
-                for identifier, event in batch:
+            self.heartbeat = time.time()
+            errors = []
+            with self.lock:
+                batch = list(self.outbox.items())[:64]
+            for identifier, event in batch:
+                try:
                     self.persist(event)
                     with self.lock:
                         if self.outbox.get(identifier) is event:
                             self.outbox.pop(identifier, None)
-                self.error = None
-            except Exception as error:
-                logger.warning("Door persistence retry error_type=%s", type(error).__name__)
-                self.error = "Door log/config storage unavailable; queued writes will retry"
-                if self.stop.is_set():
-                    break
+                        self.retry_counts.pop(identifier, None)
+                except Exception as error:
+                    with self.lock:
+                        self.retry_counts[identifier] = self.retry_counts.get(identifier, 0) + 1
+                        self.last_failed_event = identifier
+                        if self.outbox.get(identifier) is event:
+                            self.outbox.pop(identifier)
+                            self.outbox[identifier] = event
+                    message = (
+                        "Invalid crossing scope; queued event requires repair"
+                        if isinstance(error, ValueError)
+                        else "Door log storage unavailable; queued writes will retry"
+                    )
+                    errors.append(message)
+                    logger.error(
+                        "Door write retry crossing=%s camera=%s attempt=%s error_type=%s",
+                        identifier,
+                        event.get("camera_id"),
+                        self.retry_counts[identifier],
+                        type(error).__name__,
+                    )
+            if not self.stop.is_set() and time.monotonic() - polled > 1:
+                try:
+                    self.refresh()
+                    self.expire_pending()
+                except Exception as error:
+                    errors.append("Door config/expiry storage unavailable; retrying")
+                    logger.error("Door maintenance retry error_type=%s", type(error).__name__)
+                polled = time.monotonic()
+            self.error = "; ".join(sorted(set(errors))) if errors else None
+            if self.stop.is_set() and errors:
+                break
             self.stop.wait(0.1)

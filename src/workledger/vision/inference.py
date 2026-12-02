@@ -7,11 +7,9 @@ import cv2
 import numpy as np
 
 from .downloads import PERSON_ONNX, REID, missing
-from .face_confirmation import FaceConfirmation
 from .face_engine import FaceEngine
 from .person_detector import PersonDetector
 from .pose_matcher import PoseAdaptiveMatcher
-from .providers import session_report
 
 
 def normalized(vector):
@@ -67,11 +65,6 @@ class Inference:
             root / PERSON_ONNX, settings.inference_threads, settings.person_detection_threshold
         )
         self.reid_model = core.compile_model(str(root / (REID + ".xml")), "CPU", options)
-        self.provider_info = {
-            "adaface": session_report(self.engine.rec_session),
-            "retinaface": session_report(self.engine.detector.model),
-            "yolox": session_report(self.person_detector.session),
-        }
         self.timings = {}
 
     @staticmethod
@@ -185,29 +178,15 @@ class Inference:
         matcher=None,
         association_hints=None,
         on_progress=None,
-        native_frame=None,
     ):
         with self.lock:
             began = time.perf_counter()
             people = self._people(frame)
             body_done = time.perf_counter()
-            source = native_frame if native_frame is not None else frame
-            detected_native = self.engine.detect_faces(source)
-            if counts is not None:
-                counts["poor_pose"] += getattr(self.engine, "geometry_rejections", 0)
-            scale = np.array([frame.shape[1] / source.shape[1], frame.shape[0] / source.shape[0]])
-            detected = [
-                (box * np.tile(scale, 2), confidence, kps * scale)
-                for box, confidence, kps in detected_native
-            ]
-            # Separate per-camera detector history, shared model/session remains serialized.
-            owner = tracker if tracker is not None else self
-            if not hasattr(owner, "face_confirmation"):
-                owner.face_confirmation = FaceConfirmation()
-            confirmed = owner.face_confirmation.update([box for box, _, _ in detected], at)
+            detected = self.engine.detect_faces(frame)
             if not detected and counts is not None:
                 counts["no_face"] += 1
-            for face_index, (box, confidence, kps) in enumerate(detected):
+            for box, confidence, kps in detected:
                 cx, cy = (box[:2] + box[2:]) / 2
                 candidates = [
                     person
@@ -229,21 +208,18 @@ class Inference:
                         ) / max(pb[3] - pb[1], 1)
 
                     candidates.sort(key=head_distance)
-                    if (
+                    ambiguous = (
                         len(candidates) > 1
                         and head_distance(candidates[1]) - head_distance(candidates[0]) < 0.12
-                    ):
-                        continue
-                    person = candidates[0]
+                    )
+                    person = None if ambiguous else candidates[0]
                 else:
-                    # A second/poorly located face inside an existing body must not
-                    # become another counted person or borrow that body's identity.
-                    if any(
-                        p["box"][0] <= cx <= p["box"][2] and p["box"][1] <= cy <= p["box"][3]
-                        for p in people
-                    ):
-                        continue
+                    person = None
+                if person is None:
+                    # An uncertain BODY association must not discard a real face.
+                    # Keep it independent; never borrow a body's identity/foot anchor.
                     person = {
+                        "person_detected": False,
                         "box": box.tolist(),
                         "body": None,
                         "employee_id": None,
@@ -252,17 +228,10 @@ class Inference:
                         "face_vector": None,
                     }
                     people.append(person)
-                person.update(
-                    face_box=box.tolist(),
-                    face_kps=kps,
-                    detection_score=confidence,
-                    face_confirmed=confirmed[face_index],
-                    native_face_box=detected_native[face_index][0],
-                    native_face_kps=detected_native[face_index][2],
-                )
+                person.update(face_box=box.tolist(), face_kps=kps, detection_score=confidence)
             if on_progress is not None:
-                # Publish candidate metadata early; presentation hides rectangles
-                # until three real detector observations have confirmed geometry.
+                # Publish all detected face boxes before association can request
+                # body features, or quality gates/embedding work can block them.
                 on_progress(people, "detected")
             if tracker is not None:
                 tracker.associate(
@@ -286,34 +255,22 @@ class Inference:
                     self.settings.face_margin,
                     self.settings.side_face_threshold,
                     self.settings.side_face_margin,
+                    masked_threshold=self.settings.masked_face_threshold,
                 )
             embedded, skipped = 0, 0
             for person in people:
                 if "face_box" not in person:
                     continue
                 track = tracker.tracks.get(person.get("_track_id")) if tracker else None
-                interval = (
-                    self.settings.portal_verify_seconds
-                    if role in {"entry", "exit"}
-                    else self.settings.face_verify_seconds
-                )
-                if (
-                    track is not None
-                    and track.is_locked
-                    and track.hits >= self.settings.confirmation_frames
-                    and track.locked_employee_id in matcher.employee_ids
-                    and (
-                        role not in {"entry", "exit"}
-                        or at - track.attendance_verified_at < interval
+                if track is not None and track.is_locked:
+                    reliable = (
+                        person.get("_association_reliable", True)
+                        and not person.get("_association_ambiguous")
+                        and not track.needs_reverification
                     )
-                    and not track.needs_reverification
-                    and not person.get("_recovered")
-                    and not person.get("_association_ambiguous")
-                    and person.get("_association_reliable")
-                ):
                     person.update(
-                        employee_id=track.locked_employee_id,
-                        method="face_cached",
+                        employee_id=track.locked_employee_id if reliable else None,
+                        method="face_cached" if reliable else "unknown",
                         score=track.display_score,
                         recognition_skipped=True,
                         attendance_eligible=False,
@@ -322,9 +279,9 @@ class Inference:
                     continue
                 try:
                     aligned, quality = self.engine.preprocess_and_align(
-                        source,
-                        person["native_face_box"],
-                        person["native_face_kps"],
+                        frame,
+                        person["face_box"],
+                        person["face_kps"],
                         self.settings.face_min_pixels,
                     )
                 except ValueError as error:
@@ -357,7 +314,10 @@ class Inference:
                 # Any quality-qualified angle may verify the same locked identity.
                 # Switching identities still requires sustained strong frontal evidence.
                 vector = self.engine.get_embedding(aligned)
-                identity, score, gap = matcher.match(vector, quality["yaw_ratio"])
+                if person.get("masked") is True:
+                    identity, score, gap = matcher.match(vector, quality["yaw_ratio"], masked=True)
+                else:
+                    identity, score, gap = matcher.match(vector, quality["yaw_ratio"])
                 embedded += 1
                 if track is not None:
                     track.last_face_vector = vector
@@ -456,9 +416,5 @@ class Inference:
                 "face_pipeline_ms": round((face_done - body_done) * 1000, 1),
                 "embeddings_computed": embedded,
                 "embeddings_skipped": skipped,
-                "alignment_source_width": source.shape[1],
-                "alignment_source_height": source.shape[0],
-                "native_alignment": int(native_frame is not None),
-                "confirmed_face_detections": sum(confirmed),
             }
             return people

@@ -521,7 +521,13 @@ def create_app(settings: Settings | None = None):
             and e.kind in {"entry", "exit"}
             and business_date(e.occurred_at, site.timezone, site.shift_start) == day
         ]
-        return {"rows": rows, "unknown_events": len(unknown)}
+        return {
+            "rows": rows,
+            "unknown_events": len(unknown),
+            "site_timezone": site.timezone,
+            "revision": digest([(row["employee"]["id"], row["revision"]) for row in rows]),
+            "generated_at": now(),
+        }
 
     @app.post("/api/v1/attendance/decisions")
     def decide(body: DecisionInput, user=Depends(current_user), db=Depends(db_dependency)):

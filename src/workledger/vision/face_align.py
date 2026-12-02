@@ -84,23 +84,21 @@ def landmark_geometry(landmark, box):
     }
 
 
-def detection_geometry(landmark, box):
-    """Reject impossible face proposals before preview; preserve roll/side-view support."""
-    result = landmark_geometry(landmark, box)
-    points = np.asarray(landmark, np.float64)
-    bounds = np.asarray(box, np.float64)
-    width, height = bounds[2:] - bounds[:2]
-    eye = points[1] - points[0]
-    distance = result["eye_distance"]
-    down = np.array([-eye[1], eye[0]]) / distance
-    y = (points - (points[0] + points[1]) / 2) @ down / distance
-    mouth = np.linalg.norm(points[4] - points[3]) / distance
+def live_geometry(landmark, box):
+    """Size-independent upright five-point sanity gate for live detections."""
+    points, bounds = np.asarray(landmark, float), np.asarray(box, float)
     if (
-        not 0.65 <= width / height <= 1.45
-        or not 0.08 <= distance / width <= 0.9
-        or not 0.12 <= mouth <= 1.8
-        or y[2] <= 0.05
-        or min(y[3], y[4]) <= y[2] + 0.05
+        points.shape != (5, 2)
+        or bounds.shape != (4,)
+        or not np.isfinite(points).all()
+        or not np.isfinite(bounds).all()
     ):
-        raise ValueError("Face landmarks unreliable: eye/nose/mouth ordering or proportions")
-    return result
+        return False
+    width, height = bounds[2:] - bounds[:2]
+    if min(width, height) <= 0 or not 0.60 <= width / height <= 1.50:
+        return False
+    return bool(
+        np.all(points >= bounds[:2])
+        and np.all(points <= bounds[2:])
+        and max(points[0, 1], points[1, 1]) < points[2, 1] < min(points[3, 1], points[4, 1])
+    )

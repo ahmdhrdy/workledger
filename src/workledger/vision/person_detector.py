@@ -4,15 +4,15 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from .providers import create_session
-
 
 class PersonDetector:
-    def __init__(self, path, threads=2, threshold=0.3):
+    def __init__(self, path, threads=2, threshold=0.55):
         options = ort.SessionOptions()
         options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
-        self.session = create_session(path, options)
+        self.session = ort.InferenceSession(
+            str(path), sess_options=options, providers=["CPUExecutionProvider"]
+        )
         self.input = self.session.get_inputs()[0].name
         self.height, self.width = self.session.get_inputs()[0].shape[2:]
         self.threshold = threshold
@@ -48,7 +48,12 @@ class PersonDetector:
         result = []
         while candidates:
             box, score = candidates.pop(0)
-            if min(box[2:] - box[:2]) < 10:
+            size = box[2:] - box[:2]
+            if (
+                not np.isfinite(box).all()
+                or min(size) < 10
+                or not 0.18 <= size[0] / max(size[1], 1e-8) <= 1.6
+            ):
                 continue
             result.append((box.tolist(), float(score)))
             remaining = []

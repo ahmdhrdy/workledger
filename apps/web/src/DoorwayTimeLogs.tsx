@@ -1,38 +1,100 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 
 type Crossing = {
   id: string;
-  employee_id: string | null;
   employee_name: string | null;
+  employee_code: string | null;
   camera_name: string;
   zone_name: string;
   kind: string;
   occurred_at: string;
+  timestamp: string;
+  timezone: string;
+  timestamp_precision?: string;
   status: string;
   confidence: number | null;
   reason: string;
-  zone_version: number;
+  track_id: string;
+  face_preview_url: string | null;
+  face_preview_kind?: string;
+  face_preview_at?: number;
+  direction_rule?: string;
 };
+type Page = { items: Crossing[]; next_cursor: string | null; total: number };
+function Face({ row }: { row: Crossing }) {
+  const [failed, setFailed] = useState(false);
+  const [flipped, setFlipped] = useState(false);
+  return (
+    <div className="door-face">
+      {row.face_preview_url && !failed ? (
+        <>
+          <img
+            src={row.face_preview_url}
+            alt={`Crossing face of ${row.employee_name || "unknown person"}`}
+            title={
+              row.face_preview_at
+                ? `Face observed ${new Date(row.face_preview_at * 1000).toLocaleString(undefined, { timeZone: row.timezone })}`
+                : "Crossing face preview"
+            }
+            width={72}
+            height={72}
+            loading="lazy"
+            style={{ transform: flipped ? "scaleX(-1)" : undefined }}
+            onError={() => setFailed(true)}
+          />
+          <button
+            type="button"
+            className="door-face-flip"
+            onClick={() => setFlipped((v) => !v)}
+            aria-pressed={flipped}
+          >
+            Flip preview
+          </button>
+        </>
+      ) : (
+        <span className="door-face-missing">
+          No face
+          <br />
+          captured
+        </span>
+      )}
+    </div>
+  );
+}
 export default function DoorwayTimeLogs({
   camera,
 }: {
   camera: { id: string; name: string };
 }) {
-  const [logs, setLogs] = useState<Crossing[]>([]);
+  const [data, setData] = useState<Page>({
+    items: [],
+    next_cursor: null,
+    total: 0,
+  });
   const [error, setError] = useState("");
   const [updated, setUpdated] = useState<Date | null>(null);
   const [loading, setLoading] = useState(true);
+  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  const before = cursors[cursors.length - 1];
+  const revision = useRef("");
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
     async function load() {
       try {
-        const rows = await api<Crossing[]>(
-          `/local/cameras/${camera.id}/door-crossings`,
+        const page = await api<Page>(
+          `/local/cameras/${camera.id}/door-crossings?page=true&limit=50${before ? `&before=${encodeURIComponent(before)}` : ""}`,
         );
         if (!cancelled) {
-          setLogs(rows);
+          const next = page.items
+            .map((r) => `${r.id}:${r.status}:${r.employee_name}`)
+            .join("|");
+          if (next !== revision.current) {
+            revision.current = next;
+            window.dispatchEvent(new Event("workledger:door-events"));
+          }
+          setData(page);
           setUpdated(new Date());
           setError("");
         }
@@ -45,108 +107,165 @@ export default function DoorwayTimeLogs({
         }
       }
     }
-    setLogs([]);
+    setData({ items: [], next_cursor: null, total: 0 });
     setLoading(true);
     void load();
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [camera.id]);
+  }, [camera.id, before]);
   return (
-    <section className="door-log-panel" aria-label="Recent doorway time logs">
+    <section className="door-log-panel" aria-label="Doorway event history">
       <header>
         <div>
-          <h3>Recent doorway time logs</h3>
-          <p>{camera.name} · Updates automatically every 2 seconds</p>
+          <h3>Entry & exit history</h3>
+          <p>
+            {camera.name} · {data.total} events · Newest first
+          </p>
         </div>
         <span className="fineprint">
           {updated ? `Updated ${updated.toLocaleTimeString()}` : "Connecting…"}
         </span>
       </header>
       <p className="fineprint">
-        Timestamps use {Intl.DateTimeFormat().resolvedOptions().timeZone}. Only
-        confirmed records count toward attendance. Match scores are cosine
-        similarity, not confidence percentages.
+        Includes confirmed, pending and review events. Times use{" "}
+        {data.items[0]?.timezone || "the camera site's timezone"}. Confirmed
+        employee events update Attendance automatically.
       </p>
       {error && (
         <p className="form-error" role="alert">
-          Could not refresh doorway logs: {error}. Retrying automatically.
+          Could not refresh logs: {error}. Retrying automatically.
         </p>
       )}
       <div className="door-table-scroll">
-        <table>
+        <table className="door-history-table">
           <thead>
             <tr>
-              <th>Exact timestamp</th>
-              <th>Employee / ID</th>
+              <th>Face</th>
+              <th>Person</th>
               <th>Direction</th>
-              <th>Camera / zone</th>
-              <th>Status / match</th>
-              <th>Details</th>
+              <th>Time & date</th>
+              <th>Camera / doorway</th>
+              <th>Match / status</th>
             </tr>
           </thead>
           <tbody>
-            {logs.map((log) => (
-              <tr key={log.id}>
-                <td>
-                  <time dateTime={log.occurred_at}>
-                    {new Date(log.occurred_at).toLocaleString(undefined, {
-                      year: "numeric",
-                      month: "2-digit",
-                      day: "2-digit",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                      second: "2-digit",
-                      fractionalSecondDigits: 3,
-                      hour12: false,
-                    })}
-                  </time>
-                </td>
-                <td>
-                  <strong>{log.employee_name || "Unverified person"}</strong>
-                  <small>{log.employee_id || "Identity pending"}</small>
-                </td>
-                <td>
-                  <span
-                    className={`door-direction ${log.kind === "entry" ? "in" : "out"}`}
-                  >
-                    {log.kind === "entry" ? "IN" : "OUT"}
-                  </span>
-                </td>
-                <td>
-                  {log.camera_name || camera.name}
-                  <small>
-                    {log.zone_name || "Doorway"} · v{log.zone_version}
-                  </small>
-                </td>
-                <td>
-                  <span className={`door-event-status ${log.status}`}>
-                    {log.status}
-                  </span>
-                  <small>
-                    Match:{" "}
-                    {log.confidence == null
-                      ? "not available"
-                      : log.confidence.toFixed(3)}
-                  </small>
-                </td>
-                <td>{log.reason.replaceAll("_", " ")}</td>
-              </tr>
-            ))}
-            {!logs.length && (
+            {data.items.map((row) => {
+              const at = new Date(row.timestamp || row.occurred_at);
+              return (
+                <tr key={row.id}>
+                  <td>
+                    <Face row={row} />
+                  </td>
+                  <td title={`Track: ${row.track_id}`}>
+                    <strong>{row.employee_name || "Unknown Person"}</strong>
+                    <small>
+                      {row.employee_code || "Identity not confirmed"}
+                    </small>
+                  </td>
+                  <td>
+                    <span
+                      className={`door-direction ${row.kind === "entry" ? "in" : "out"}`}
+                    >
+                      {row.kind === "entry" ? "ENTRY (IN)" : "EXIT (OUT)"}
+                    </span>
+                    {row.direction_rule === "alternate" && (
+                      <small>Inferred direction</small>
+                    )}
+                  </td>
+                  <td>
+                    <time dateTime={row.timestamp}>
+                      {at.toLocaleTimeString(undefined, {
+                        timeZone: row.timezone,
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        second: "2-digit",
+                        hour12: true,
+                      })}
+                    </time>
+                    <small>
+                      {at.toLocaleDateString(undefined, {
+                        timeZone: row.timezone,
+                        year: "numeric",
+                        month: "short",
+                        day: "numeric",
+                      })}
+                    </small>
+                    {row.timestamp_precision === "interpolated" && (
+                      <small title="Estimated between camera observations">
+                        Estimated crossing time
+                      </small>
+                    )}
+                  </td>
+                  <td>
+                    {row.camera_name}
+                    <small>{row.zone_name}</small>
+                  </td>
+                  <td>
+                    <span className={`door-event-status ${row.status}`}>
+                      {row.status === "confirmed"
+                        ? "Confirmed"
+                        : row.status === "pending"
+                          ? "Verifying identity"
+                          : row.status === "review"
+                            ? "Needs review"
+                            : row.status}
+                    </span>
+                    <small>
+                      Similarity:{" "}
+                      {row.confidence == null
+                        ? "Unavailable"
+                        : row.confidence.toFixed(3)}
+                    </small>
+                    <details>
+                      <summary>Details</summary>
+                      {row.reason.replaceAll("_", " ")}
+                    </details>
+                  </td>
+                </tr>
+              );
+            })}
+            {!data.items.length && (
               <tr>
                 <td colSpan={6}>
                   {loading
-                    ? "Loading crossings…"
+                    ? "Loading events…"
                     : error
-                      ? "No current log data available."
-                      : "No doorway crossings recorded yet. Complete A → Transition → B or the reverse; inspect Live trigger diagnostics if no row appears."}
+                      ? "Event history unavailable."
+                      : "No completed doorway crossings yet. Open troubleshooting above to check the selected anchor and zone path."}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
+      </div>
+      <div className="door-history-pagination">
+        <span>
+          Page {cursors.length} · Up to 50 events per page · Refreshes every 2
+          seconds
+        </span>
+        <button
+          className="button secondary"
+          disabled={loading || cursors.length === 1}
+          onClick={() => setCursors([null])}
+        >
+          Latest
+        </button>
+        <button
+          className="button secondary"
+          disabled={loading || cursors.length === 1}
+          onClick={() => setCursors((v) => v.slice(0, -1))}
+        >
+          Newer
+        </button>
+        <button
+          className="button secondary"
+          disabled={loading || !data.next_cursor}
+          onClick={() => setCursors((v) => [...v, data.next_cursor])}
+        >
+          Older events
+        </button>
       </div>
     </section>
   );

@@ -16,7 +16,7 @@ from workledger.models import Camera, Employee, Site, SourceEvent
 
 from .appearance import DailyGallery, clothing_colors, day_window
 from .background import BackgroundIO
-from .capture import Decoder, preview_image
+from .capture import Decoder
 from .door_service import DoorZoneService
 from .downloads import missing
 from .face_engine import MODEL_REVISION, model_identity
@@ -56,7 +56,7 @@ class VisionRuntime:
         self.gallery_index = GalleryIndex(
             settings.local_data_dir, self.model_id, settings, factory=factory
         )
-        self.doors = DoorZoneService(factory)
+        self.doors = DoorZoneService(factory, self.store)
         self.io = BackgroundIO()
         self.gallery_errors = {}
         self.gallery_build_lock = threading.RLock()
@@ -172,7 +172,7 @@ class VisionRuntime:
             self.model_state = "loading"
             try:
                 self.model = Inference(self.settings)
-                self.model_state, self.model_message = "ready", "Local inference models loaded"
+                self.model_state, self.model_message = "ready", "CPU models loaded"
             except Exception:
                 self.model_state, self.model_message = (
                     "error",
@@ -210,7 +210,9 @@ class VisionRuntime:
                 confirmations=self.settings.confirmation_frames, settings=self.settings
             )
             self.flows[identifier] = Flow()
-            self.preview_trackers[identifier] = PreviewTracker()
+            self.preview_trackers[identifier] = PreviewTracker(
+                min_hits=getattr(self.settings, "preview_min_hits", 3)
+            )
             self.refresh_times[identifier] = deque()
             self.recognition_counts[identifier] = Counter(
                 {name: 0 for name in RECOGNITION_COUNTERS}
@@ -270,8 +272,11 @@ class VisionRuntime:
                         source_height=message.get("source_height"),
                         source_fps=message.get("source_fps"),
                     )
-                    if message["at"] >= self.frames.get(identifier, {}).get("at", -1):
-                        self.frames[identifier] = {"jpeg": message["jpeg"], "at": message["at"]}
+                    self.frames[identifier] = {
+                        "jpeg": message["jpeg"],
+                        "native_jpeg": message.get("native_jpeg") or message["jpeg"],
+                        "at": message["at"],
+                    }
             return self.frames.get(identifier)
 
     def state(self, identifier):
@@ -344,7 +349,9 @@ class VisionRuntime:
                     )
                     self.flows[camera] = Flow()
                     self.overlays.pop(camera, None)
-                    self.preview_trackers[camera] = PreviewTracker()
+                    self.preview_trackers[camera] = PreviewTracker(
+                        min_hits=getattr(self.settings, "preview_min_hits", 3)
+                    )
                     self.preview_frames.pop(camera, None)
         try:
             self.templates(company, site)
@@ -498,7 +505,9 @@ class VisionRuntime:
                         )
                         self.flows[camera_id] = Flow()
                         self.overlays.pop(camera_id, None)
-                        self.preview_trackers[camera_id] = PreviewTracker()
+                        self.preview_trackers[camera_id] = PreviewTracker(
+                            min_hits=getattr(self.settings, "preview_min_hits", 3)
+                        )
                     config["identity_day"] = day
                 self.last_daily_purge = current
             if time.time() - self.last_retention > 3600:
@@ -551,24 +560,10 @@ class VisionRuntime:
                         self.last_inference[identifier] = time.monotonic()
                     self.processed[identifier] = frame["at"]
                     began = time.perf_counter()
-                    native_frame = None
-                    if full_refresh and hasattr(decoder, "native_frame"):
-                        packet = decoder.native_frame()
-                        if packet and packet["at"] >= frame["at"]:
-                            native_frame = packet["native"]
-                            image = preview_image(native_frame)
-                            okay, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 82])
-                            if not okay:
-                                continue
-                            frame = {"at": packet["at"], "jpeg": jpeg.tobytes()}
-                            with self.lock:
-                                if frame["at"] >= self.frames.get(identifier, {}).get("at", -1):
-                                    self.frames[identifier] = frame
-                            self.processed[identifier] = frame["at"]
-                    if native_frame is None:
-                        image = cv2.imdecode(
-                            np.frombuffer(frame["jpeg"], np.uint8), cv2.IMREAD_COLOR
-                        )
+                    image = cv2.imdecode(
+                        np.frombuffer(frame.get("native_jpeg", frame["jpeg"]), np.uint8),
+                        cv2.IMREAD_COLOR,
+                    )
                     frame_counts = Counter()
                     templates = self.templates(config["company_id"], config["site_id"])
                     names = {
@@ -578,7 +573,11 @@ class VisionRuntime:
 
                     def publish_progress(detected_people, stage):
                         snapshot = detection_overlay(
-                            {**frame, "shape": image.shape},
+                            {
+                                **frame,
+                                "jpeg": frame.get("native_jpeg", frame["jpeg"]),
+                                "shape": image.shape,
+                            },
                             detected_people,
                             active_tracker,
                             names,
@@ -603,7 +602,6 @@ class VisionRuntime:
                             templates,
                             frame_counts,
                             tracker=active_tracker,
-                            native_frame=native_frame,
                             on_progress=publish_progress,
                             at=frame["at"],
                             role="entry" if door_active else config["role"],
@@ -834,6 +832,10 @@ class VisionRuntime:
                             {
                                 "track_id": t.id,
                                 "attendance_proof": {
+                                    "face_lock_employee_id": t.locked_employee_id
+                                    if t.is_locked
+                                    else None,
+                                    "face_verified_at": t.verified_at,
                                     "attendance_verified_at": t.attendance_verified_at,
                                     "attendance_employee_id": t.attendance_employee_id,
                                     "hits": t.hits,
@@ -885,15 +887,12 @@ class VisionRuntime:
                                 ),
                                 "detection_score": round(t.latest.get("detection_score", 0), 3),
                             }
-                            for t in [
-                                track
-                                for track in tracks
-                                if track.latest.get("face_box")
-                                and track.latest.get("face_confirmed", True)
-                            ][:30]
+                            for t in [track for track in tracks if track.latest.get("face_box")][
+                                :30
+                            ]
                         ]
                         self.overlays[identifier] = {
-                            "source_jpeg": frame["jpeg"],
+                            "source_jpeg": frame.get("native_jpeg", frame["jpeg"]),
                             "at": frame["at"],
                             "revision": time.monotonic_ns(),
                             "stage": "complete",
@@ -901,13 +900,14 @@ class VisionRuntime:
                             "persons": [
                                 {
                                     "id": track.id,
+                                    "face_landmarks": np.asarray(track.latest["face_kps"]).tolist()
+                                    if track.latest.get("face_kps") is not None
+                                    else None,
                                     "person_detected": track.latest.get("person_detected", False),
                                     "box": list(track.box),
                                     "face_box": track.latest.get(
                                         "preview_face_box", track.latest.get("face_box")
-                                    )
-                                    if track.latest.get("face_confirmed", True)
-                                    else None,
+                                    ),
                                     "label": next(
                                         (
                                             label
@@ -917,6 +917,10 @@ class VisionRuntime:
                                         {
                                             "track_id": track.id,
                                             "attendance_proof": {
+                                                "face_lock_employee_id": track.locked_employee_id
+                                                if track.is_locked
+                                                else None,
+                                                "face_verified_at": track.verified_at,
                                                 "attendance_verified_at": track.attendance_verified_at,
                                                 "attendance_employee_id": track.attendance_employee_id,
                                                 "hits": track.hits,
@@ -985,11 +989,35 @@ class VisionRuntime:
                     # oldest-first fairness among workplace cameras.
                     if full_refresh:
                         break
-                except Exception:
+                except Exception as error:
+                    import traceback
+
+                    frames = traceback.extract_tb(error.__traceback__)
+                    last = frames[-1] if frames else None
+                    location = (
+                        f"{Path(last.filename).name}:{last.name}:{last.lineno}"
+                        if last
+                        else "unknown"
+                    )
+                    signature = (type(error).__name__, location)
                     with self.lock:
-                        self.states.setdefault(identifier, {}).update(
-                            message="Inference failed for this frame; see local model self-test",
-                            inference_error=True,
+                        state = self.states.setdefault(identifier, {})
+                        previous = (
+                            state.get("inference_error_type"),
+                            state.get("inference_error_location"),
                         )
-                    # Avoid raw decoder exceptions or config data appearing in logs.
+                        state.update(
+                            message=f"Face inference failed ({signature[0]} at {location}); inspect API log",
+                            inference_error=True,
+                            inference_error_type=signature[0],
+                            inference_error_location=location,
+                        )
+                    if signature != previous:
+                        # Log the failing operation, without decoder URLs, secrets or locals.
+                        logger.error(
+                            "Inference failed camera=%s error_type=%s location=%s",
+                            identifier,
+                            signature[0],
+                            location,
+                        )
                     self.stop.wait(0.1)

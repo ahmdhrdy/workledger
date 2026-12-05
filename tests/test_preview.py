@@ -83,11 +83,11 @@ def test_people_without_faces_count_and_empty_scene_resets():
     source = frame(scene(), 10)
     people = [{"id": 1, "box": [100, 60, 220, 260], "face_box": None, "label": {}}]
     result = tracker.render(source, analysis(source, people))
-    assert result["people"] == 1 and result["labels"] == []
+    assert result["people"] == 0 and result["labels"] == []
     newer = frame(np.zeros_like(scene()), 10.5)
     assert tracker.render(newer, analysis(newer, []))["people"] == 0
     stale = tracker.render(frame(scene(), 16), analysis(newer, []))
-    assert stale["people"] == -1
+    assert stale["people"] == 0
 
 
 def test_expired_identity_loses_name_but_keeps_face_geometry():
@@ -126,7 +126,13 @@ def scheduler():
         return vector.copy()
 
     model.engine = SimpleNamespace(
-        detect_faces=lambda frame: [(np.array([10.0, 10.0, 100.0, 100.0]), 0.9, np.zeros((5, 2)))],
+        detect_faces=lambda frame: [
+            (
+                np.array([10.0, 10.0, 100.0, 100.0]),
+                0.9,
+                np.array([[32, 35], [76, 35], [54, 57], [36, 80], [73, 80]]),
+            )
+        ],
         preprocess_and_align=lambda *args: (
             np.zeros((112, 112, 3)),
             {"yaw_ratio": 0.9, "quality": 100},
@@ -144,14 +150,14 @@ def test_scheduler_skips_all_embeddings_after_lock_even_when_match_would_drop():
     for at in (1, 1.1, 1.2):
         people = model.analyze(image, [], tracker=tracker, at=at, matcher=matcher)
         track = tracker.update(people, at)[0]
-    assert len(calls) == 2 and track.is_locked
+    assert len(calls) == 1 and track.is_locked
     vector[:] = 0
     vector[1] = 1
     for at in (1.3, 2.5, 2.7, 3.6):
         people = model.analyze(image, [], tracker=tracker, at=at, matcher=matcher)
         tracker.update(people, at)
         assert people[0]["employee_id"] == "employee" and people[0]["recognition_skipped"]
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 def test_empty_gallery_skips_embeddings():
@@ -162,6 +168,7 @@ def test_empty_gallery_skips_embeddings():
 
 def test_body_features_are_sampled_per_track():
     model, _, _ = scheduler()
+    model.settings.person_detection_enabled = True
     model.engine.detect_faces = lambda frame: []
     model._people = lambda frame: [
         {
@@ -203,7 +210,7 @@ def test_person_count_bridges_one_detection_miss_with_fresh_flow():
     result = tracker.render(newer, analysis(newer, []))
     assert result["people"] == 1
     expired = frame(scene(), 12)
-    assert tracker.render(expired, analysis(newer, []))["people"] == 1
+    assert tracker.render(expired, analysis(newer, []))["people"] == 0
     gone = frame(np.zeros_like(scene()), 12.1)
     tracker.render(gone, analysis(newer, []))
     assert tracker.render(frame(np.zeros_like(scene()), 13), analysis(newer, []))["people"] == 0

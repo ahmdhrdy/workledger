@@ -54,21 +54,8 @@ class TrackIdentityManager:
                     track.conflict_votes.append((at, identity))
                 else:
                     track.conflict_votes.clear()
-                votes = [(t, who) for t, who in track.conflict_votes if at - t <= self.vote_seconds]
-                if len(votes) >= 4 and all(who == identity for _, who in votes[-4:]):
-                    track.locked_employee_id = identity
-                    track.display_score, track.verified_at = person["score"], at
-                    track.locked_face_vector = person.get("face_vector")
-                    track.attendance_employee_id = (
-                        identity if person.get("attendance_eligible", False) else None
-                    )
-                    track.attendance_verified_at = (
-                        at if person.get("attendance_eligible", False) else -1e9
-                    )
-                    track.emitted = track.unknown_emitted = False
-                    track.last_side, track.crossing_at = None, 0
-                    track.conflict_votes.clear()
-                    track.needs_reverification = False
+                # A live person's lock is immutable. Conflicting evidence may
+                # withhold attribution, but cannot turn this body into another employee.
             # Failed comparison/quality gates do not downgrade a locked identity.
             track.employee_id = track.display_employee_id = track.locked_employee_id
             track.display_until = float("inf")

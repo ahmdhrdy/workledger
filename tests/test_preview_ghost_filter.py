@@ -16,25 +16,25 @@ def unconfirmed(source, landmarks=None):
     return metadata
 
 
-def test_unknown_rectangle_needs_two_sources_not_repeated_polls_or_revisions():
+def test_validated_unknown_rectangle_is_immediate_without_mutating_attendance():
     preview = PreviewTracker()
     first = frame(scene(), 1)
     metadata = unconfirmed(first)
     saved = copy.deepcopy(metadata)
-    assert preview.render(first, metadata)["labels"] == []
+    assert preview.render(first, metadata)["labels"]
     for _ in range(4):
-        assert preview.render(first, metadata)["labels"] == []
+        assert preview.render(first, metadata)["labels"]
     revised = {**metadata, "revision": 1}
-    assert preview.render(first, revised)["labels"] == []
+    assert preview.render(first, revised)["labels"]
     assert metadata == saved
-    # The hidden rectangle did not remove body observations used by door geometry.
+    # Display responsiveness does not alter door observations.
     assert len(preview.door_observations(1, 3)) == 1
     second = frame(scene(), 1.2)
     assert len(preview.render(second, unconfirmed(second))["labels"]) == 1
     missing = frame(scene(), 1.4)
-    assert preview.render(missing, analysis(missing, []))["labels"] == []
+    assert preview.render(missing, analysis(missing, []))["labels"]  # Fresh flow bridges a short miss.
     returned = frame(scene(), 1.6)
-    assert preview.render(returned, unconfirmed(returned))["labels"] == []
+    assert preview.render(returned, unconfirmed(returned))["labels"]
 
 
 def test_valid_employee_match_keeps_previous_immediate_display():

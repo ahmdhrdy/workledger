@@ -363,10 +363,16 @@ class DoorCrossingEngine:
                 observed_hits=state.hits,
                 path_reset=path_reset,
             )
+            instant = self.verified(observation, at)
             if (
                 zone is None
-                or state.hits < config["inertia"]
-                or at - state.candidate_at + 1e-6 < config["stable_ms"] / 1000
+                or (
+                    not instant
+                    and (
+                        state.hits < config["inertia"]
+                        or at - state.candidate_at + 1e-6 < config["stable_ms"] / 1000
+                    )
+                )
             ) and bridge_at is None:
                 continue
             if zone == state.stable:

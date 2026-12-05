@@ -1,4 +1,5 @@
 import base64
+import logging
 import threading
 import time
 from pathlib import Path
@@ -6,8 +7,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .downloads import PERSON_ONNX, REID, missing
+from .downloads import FACE_DETECT, FACE_RECOGNIZE, PERSON_ONNX, REID, missing
 from .face_engine import FaceEngine
+from .face_proposals import FaceProposalGuard
+from .face_proposals import iou as face_iou
 from .person_detector import PersonDetector
 from .pose_matcher import PoseAdaptiveMatcher
 
@@ -46,6 +49,8 @@ def rank(vector, templates, threshold, margin, counts=None):
 class Inference:
     def __init__(self, settings):
         absent = missing(settings.model_dir)
+        if not settings.person_detection_enabled:
+            absent = [name for name in absent if name in {FACE_DETECT, FACE_RECOGNIZE}]
         if absent:
             raise ValueError("Missing local models: " + ", ".join(absent))
         self.settings = settings
@@ -53,18 +58,35 @@ class Inference:
         self.lock = threading.RLock()
         self.engine = FaceEngine(settings)
         root = Path(settings.model_dir)
-        import openvino as ov
-
-        options = {
-            "INFERENCE_NUM_THREADS": settings.inference_threads,
-            "NUM_STREAMS": 1,
-            "PERFORMANCE_HINT": "LATENCY",
+        self.person_detector = self.reid_model = None
+        self.provider_info = {
+            "retinaface": self.engine.detector.provider_info,
+            "adaface": self.engine.rec_provider_info,
+            "yolox": {"executing": [], "policy": "disabled"},
+            "body_reid": {"executing": [], "policy": "disabled"},
         }
-        core = ov.Core()
-        self.person_detector = PersonDetector(
-            root / PERSON_ONNX, settings.inference_threads, settings.person_detection_threshold
+        if settings.person_detection_enabled:
+            import openvino as ov
+
+            options = {
+                "INFERENCE_NUM_THREADS": settings.inference_threads,
+                "NUM_STREAMS": 1,
+                "PERFORMANCE_HINT": "LATENCY",
+            }
+            self.person_detector = PersonDetector(
+                root / PERSON_ONNX, settings.inference_threads, settings.person_detection_threshold
+            )
+            self.reid_model = ov.Core().compile_model(str(root / (REID + ".xml")), "CPU", options)
+            self.provider_info.update(
+                yolox=self.person_detector.provider_info,
+                body_reid={
+                    "executing": list(self.reid_model.get_property("EXECUTION_DEVICES")),
+                    "runtime": "OpenVINO",
+                },
+            )
+        logging.getLogger("uvicorn.error.workledger.providers").info(
+            "All model execution providers: %s", self.provider_info
         )
-        self.reid_model = core.compile_model(str(root / (REID + ".xml")), "CPU", options)
         self.timings = {}
 
     @staticmethod
@@ -141,6 +163,8 @@ class Inference:
 
     def _people(self, frame):
         people = []
+        if self.person_detector is None:
+            return people
         for box, confidence in self.person_detector.detect(frame):
             people.append(
                 {
@@ -184,6 +208,48 @@ class Inference:
             people = self._people(frame)
             body_done = time.perf_counter()
             detected = self.engine.detect_faces(frame)
+            guard = getattr(tracker, "face_proposal_guard", None) if tracker else None
+            if guard is None:
+                guard = FaceProposalGuard(self.settings.live_detection_threshold)
+                if tracker is not None:
+                    tracker.face_proposal_guard = guard
+            bodies = [p["box"] for p in people if p.get("person_detected")]
+            detector = getattr(self, "person_detector", None)
+            bodies += getattr(detector, "face_support_boxes", [])
+            valid = []
+            if tracker is not None:
+                tracker.suppressed_faces = []
+            for box, confidence, kps in detected:
+                known = bool(
+                    tracker
+                    and any(
+                        t.is_locked and face_iou(box, t.box) >= 0.3
+                        for t in tracker.tracks.values()
+                        if 0 <= (at or 0) - t.seen <= 1.5
+                    )
+                )
+                accepted, reason = guard.accept(
+                    box,
+                    confidence,
+                    kps,
+                    frame.shape,
+                    bodies,
+                    at or 0,
+                    face_only=not self.settings.person_detection_enabled,
+                    frame=frame,
+                    locked=known,
+                )
+                if accepted:
+                    valid.append((box, confidence, kps))
+                else:
+                    if tracker is not None and reason in {
+                        "stationary_background",
+                        "background_hotspot",
+                    }:
+                        tracker.suppressed_faces.append(list(box))
+                    if counts is not None:
+                        counts["proposal_" + reason] += 1
+            detected = valid
             if not detected and counts is not None:
                 counts["no_face"] += 1
             for box, confidence, kps in detected:
@@ -229,15 +295,23 @@ class Inference:
                     }
                     people.append(person)
                 person.update(face_box=box.tolist(), face_kps=kps, detection_score=confidence)
+            if tracker is not None and not self.settings.person_detection_enabled:
+                tracker.associate(people, at, hints=association_hints)
+                people, blocked = guard.observe_tracks(people, tracker, frame.shape, at or 0)
+                tracker.suppressed_faces.extend(blocked)
+                if counts is not None:
+                    counts["proposal_background_hotspot"] += len(blocked)
             if on_progress is not None:
                 # Publish all detected face boxes before association can request
                 # body features, or quality gates/embedding work can block them.
                 on_progress(people, "detected")
-            if tracker is not None:
+            if tracker is not None and self.settings.person_detection_enabled:
                 tracker.associate(
                     people,
                     at,
-                    appearance=lambda p: self._body_embedding(frame, p),
+                    appearance=(lambda p: self._body_embedding(frame, p))
+                    if self.settings.person_detection_enabled
+                    else None,
                     hints=association_hints,
                 )
             if matcher is None:
@@ -266,7 +340,9 @@ class Inference:
                     reliable = (
                         person.get("_association_reliable", True)
                         and not person.get("_association_ambiguous")
-                        and not track.needs_reverification
+                        and (
+                            not track.needs_reverification or person.get("_body_identity_verified")
+                        )
                     )
                     person.update(
                         employee_id=track.locked_employee_id if reliable else None,
@@ -314,10 +390,15 @@ class Inference:
                 # Any quality-qualified angle may verify the same locked identity.
                 # Switching identities still requires sustained strong frontal evidence.
                 vector = self.engine.get_embedding(aligned)
+                match_pose = (
+                    min(quality["yaw_ratio"], 0.49)
+                    if abs(quality.get("nose_offset", 0)) > 0.45
+                    else quality["yaw_ratio"]
+                )
                 if person.get("masked") is True:
-                    identity, score, gap = matcher.match(vector, quality["yaw_ratio"], masked=True)
+                    identity, score, gap = matcher.match(vector, match_pose, masked=True)
                 else:
-                    identity, score, gap = matcher.match(vector, quality["yaw_ratio"])
+                    identity, score, gap = matcher.match(vector, match_pose)
                 embedded += 1
                 if track is not None:
                     track.last_face_vector = vector
@@ -347,6 +428,8 @@ class Inference:
                     nose_offset=quality.get("nose_offset", 0),
                     match_gap=gap,
                 )
+                if tracker is not None and not self.settings.person_detection_enabled:
+                    guard.observe_tracks(people, tracker, frame.shape, at or 0)
                 if on_progress is not None:
                     on_progress(people, "matched")
             face_done = time.perf_counter()
@@ -354,7 +437,7 @@ class Inference:
             # Sample workplace re-ID per stable track. Doorways extract body features
             # when needed for a confirmed identity seed or an unknown-event review.
             for person in people:
-                if not person.get("person_detected"):
+                if not person.get("person_detected") or not self.settings.person_detection_enabled:
                     continue
                 track = tracker.tracks.get(person.get("_track_id")) if tracker else None
                 if person.get("body_fresh"):
@@ -365,8 +448,12 @@ class Inference:
                 if role != "interior":
                     confirmed_seed = (
                         person.get("employee_id") is not None
-                        and person.get("method") == "face"
-                        and (track is None or track.hits >= self.settings.confirmation_frames - 1)
+                        and person.get("method") in {"face", "face_cached", "locked"}
+                        and (
+                            track is None
+                            or track.is_locked
+                            or track.hits >= self.settings.confirmation_frames - 1
+                        )
                     )
                     unknown_review = (
                         track is not None

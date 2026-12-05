@@ -18,11 +18,12 @@ def main():
     frame = np.zeros((480, 640, 3), np.uint8)
     started = time.perf_counter()
     people = engine.analyze(frame, [])
-    # Exercise the re-identification head even though a blank frame has no people.
-    features = engine.reid_model([np.zeros((1, 3, 256, 128), np.float32)])[
-        engine.reid_model.output(0)
-    ]
-    assert np.isfinite(features).all() and features.size > 0
+    features = np.empty(0)
+    if engine.reid_model is not None:
+        features = engine.reid_model([np.zeros((1, 3, 256, 128), np.float32)])[
+            engine.reid_model.output(0)
+        ]
+        assert np.isfinite(features).all() and features.size > 0
     face_features = engine.engine.get_embedding(np.zeros((112, 112, 3), np.uint8))
     assert face_features.shape == (512,) and np.isfinite(face_features).all()
     assert people == []
@@ -35,7 +36,8 @@ def main():
                 "reid_dimensions": int(features.size),
                 "recognizer": "adaface_ir50_ms1mv2.onnx",
                 "face_dimensions": int(face_features.size),
-                "face_runtime": "ONNX Runtime CPU",
+                "face_runtime": "ONNX Runtime (see measured providers)",
+                "providers": engine.provider_info,
                 "model_id": engine.engine.model_id,
                 "opencv": cv2.__version__,
                 "notice": "Smoke test only; recognition accuracy and camera capacity not measured",

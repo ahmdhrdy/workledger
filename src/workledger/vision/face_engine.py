@@ -9,6 +9,7 @@ import numpy as np
 import onnxruntime as ort
 
 from . import face_align
+from .providers import recognizer_session
 
 MODEL_NAME = "adaface_ir50_ms1mv2.onnx"
 MODEL_REVISION = "adaface_ir50_ms1mv2:bgr112:127.5:v1"
@@ -29,10 +30,8 @@ class FaceEngine:
         options.inter_op_num_threads = 1
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.rec_session = ort.InferenceSession(
-            str(Path(settings.model_dir) / MODEL_NAME),
-            sess_options=options,
-            providers=["CPUExecutionProvider"],
+        self.rec_session, self.rec_provider_info = recognizer_session(
+            Path(settings.model_dir) / MODEL_NAME, options
         )
         input_info = self.rec_session.get_inputs()[0]
         self.rec_input_name = input_info.name
@@ -85,7 +84,8 @@ class FaceEngine:
         geometry = face_align.landmark_geometry(kps, box)
         yaw_ratio = geometry["yaw_ratio"]
         _, fit = face_align.estimate_norm(kps)
-        if fit > 18 or yaw_ratio < self.settings.face_yaw_min:
+        side_view = yaw_ratio < 0.5 or abs(geometry["nose_offset"]) > 0.45
+        if fit > (24 if side_view else 18) or yaw_ratio < self.settings.face_yaw_min:
             raise ValueError(
                 f"Face alignment unreliable (fit {fit:.1f}px, symmetry {yaw_ratio:.2f})"
             )
@@ -111,7 +111,7 @@ class FaceEngine:
         if aligned_bgr.shape != (112, 112, 3):
             raise ValueError("Expected a 112x112 BGR face")
         return np.ascontiguousarray(
-            ((aligned_bgr.astype(np.float32) / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+            ((aligned_bgr.astype(np.float32) - 127.5) / 127.5).transpose(2, 0, 1)[None]
         )
 
     def get_embedding(self, aligned_bgr):

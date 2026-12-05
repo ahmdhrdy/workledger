@@ -73,6 +73,7 @@ export default function DoorwayTimeLogs({
     total: 0,
   });
   const [error, setError] = useState("");
+  const [day, setDay] = useState("");
   const [updated, setUpdated] = useState<Date | null>(null);
   const [loading, setLoading] = useState(true);
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
@@ -81,10 +82,18 @@ export default function DoorwayTimeLogs({
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
+    let active = false;
+    let again = false;
     async function load() {
+      if (active) {
+        again = true;
+        return;
+      }
+      clearTimeout(timer);
+      active = true;
       try {
         const page = await api<Page>(
-          `/local/cameras/${camera.id}/door-crossings?page=true&limit=50${before ? `&before=${encodeURIComponent(before)}` : ""}`,
+          `/local/cameras/${camera.id}/door-crossings?page=true&limit=50${before ? `&before=${encodeURIComponent(before)}` : ""}${day ? `&day=${day}` : ""}`,
         );
         if (!cancelled) {
           const next = page.items
@@ -101,20 +110,27 @@ export default function DoorwayTimeLogs({
       } catch (e) {
         if (!cancelled) setError((e as Error).message);
       } finally {
+        active = false;
         if (!cancelled) {
           setLoading(false);
-          timer = setTimeout(load, 2000);
+          timer = setTimeout(load, again ? 0 : 2000);
+          again = false;
         }
       }
     }
     setData({ items: [], next_cursor: null, total: 0 });
     setLoading(true);
     void load();
+    const refresh = () => {
+      void load();
+    };
+    window.addEventListener("workledger:door-events", refresh);
     return () => {
+      window.removeEventListener("workledger:door-events", refresh);
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [camera.id, before]);
+  }, [camera.id, before, day]);
   return (
     <section className="door-log-panel" aria-label="Doorway event history">
       <header>
@@ -128,6 +144,28 @@ export default function DoorwayTimeLogs({
           {updated ? `Updated ${updated.toLocaleTimeString()}` : "Connecting…"}
         </span>
       </header>
+      <label className="door-history-date">
+        Business date (blank shows all history)
+        <input
+          type="date"
+          value={day}
+          onChange={(e) => {
+            setDay(e.target.value);
+            setCursors([null]);
+          }}
+        />
+        {day && (
+          <button
+            className="button secondary"
+            onClick={() => {
+              setDay("");
+              setCursors([null]);
+            }}
+          >
+            All history
+          </button>
+        )}
+      </label>
       <p className="fineprint">
         Includes confirmed, pending and review events. Times use{" "}
         {data.items[0]?.timezone || "the camera site's timezone"}. Confirmed

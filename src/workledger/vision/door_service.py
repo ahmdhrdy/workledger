@@ -16,6 +16,7 @@ from workledger.models import (
     Camera,
     CameraDoorZone,
     DoorCrossing,
+    DoorFaceEvidence,
     Employee,
     EventReview,
     Site,
@@ -23,6 +24,7 @@ from workledger.models import (
 )
 
 from .door_crossing import DoorCrossingEngine
+from .door_journal import DoorJournal
 
 logger = logging.getLogger("uvicorn.error.workledger.door.storage")
 
@@ -31,6 +33,10 @@ class DoorZoneService:
     def __init__(self, factory, store=None):
         self.factory = factory
         self.store = store
+        self.journal = DoorJournal(store) if store is not None else None
+        self.journal_error = None
+        self.backfill_cursor = ""
+        self.wake = threading.Event()
         self.face_previews = {}
         self.lock = threading.RLock()
         self.configs = {}
@@ -41,6 +47,8 @@ class DoorZoneService:
         self.retry_counts = {}
         self.last_failed_event = None
         self.heartbeat = None
+        self.last_commit_at = None
+        self.last_commit_ms = None
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, name="door-event-writer", daemon=True)
         self.boot = str(uuid4())
@@ -99,9 +107,12 @@ class DoorZoneService:
                 ],
                 "reason_counts": dict(self.engine.diagnostics.get(camera, {}).get("counts", {})),
                 "applied_version": self.applied.get(camera),
-                "writer_error": self.error,
+                "writer_error": self.error or self.journal_error,
+                "durable_outbox": self.journal is not None,
                 "writer_running": self.thread.is_alive(),
                 "writer_heartbeat": self.heartbeat,
+                "last_commit_at": self.last_commit_at,
+                "last_commit_ms": self.last_commit_ms,
                 "retry_count": sum(self.retry_counts.values()),
                 "last_failed_event": self.last_failed_event,
                 "pending_writes": sum(e["camera_id"] == camera for e in self.outbox.values()),
@@ -151,7 +162,22 @@ class DoorZoneService:
                     event["face_preview_at"] = preview[0]
                 # Confirmation/expiry updates must not discard the original crop.
                 previous = self.outbox.get(event["id"], {})
-                self.outbox[event["id"]] = {**previous, **event}
+                queued = {**previous, **event}
+                if self.journal is not None:
+                    try:
+                        self.journal.put(queued)
+                        self.journal_error = None
+                    except Exception as error:
+                        self.journal_error = (
+                            "Durable outbox unavailable; event remains uncommitted in memory"
+                        )
+                        logger.error(
+                            "Door durable spool failed crossing=%s error_type=%s",
+                            event["id"],
+                            type(error).__name__,
+                        )
+                self.outbox[event["id"]] = queued
+                self.wake.set()
                 logger.info(
                     "Door crossing camera=%s track=%s direction=%s status=%s reason=%s",
                     camera,
@@ -162,6 +188,7 @@ class DoorZoneService:
                 )
 
     def persist(self, event):
+        began = time.perf_counter()
         event = dict(event)
         jpeg = event.pop("face_jpeg", None)
         with self.factory() as db:
@@ -251,21 +278,15 @@ class DoorZoneService:
                 for key in ("has_face_preview", "face_preview_kind", "face_preview_at"):
                     if key in row.details:
                         details.setdefault(key, row.details[key])
+            encrypted_jpeg = None
             if jpeg and self.store is not None:
                 try:
-                    self.store.put_evidence(
-                        event["id"],
-                        event["company_id"],
-                        event["camera_id"],
-                        event["occurred_at"],
-                        jpeg,
-                    )
+                    encrypted_jpeg = self.store.cipher.encrypt(jpeg)
                     details["has_face_preview"] = True
                 except Exception as error:
-                    # A failed optional image must never suppress an attendance event.
-                    details["face_preview_error"] = "Image storage unavailable"
+                    details["face_preview_error"] = "Image encryption unavailable"
                     logger.warning(
-                        "Door face snapshot failed crossing=%s error_type=%s",
+                        "Door face encryption failed crossing=%s error_type=%s",
                         event["id"],
                         type(error).__name__,
                     )
@@ -352,7 +373,26 @@ class DoorZoneService:
                     )
                     db.flush()
                 row.source_event_id = event["id"]
+            if encrypted_jpeg is not None:
+                db.flush()  # Parent crossing/source rows exist in this same transaction.
+                image = db.get(DoorFaceEvidence, row.id)
+                if image is None:
+                    image = DoorFaceEvidence(
+                        crossing_id=row.id,
+                        company_id=row.company_id,
+                        site_id=row.site_id,
+                        camera_id=row.camera_id,
+                        captured_at=datetime.fromtimestamp(
+                            event.get("face_preview_at", event["occurred_at"]), UTC
+                        ),
+                        jpeg=encrypted_jpeg,
+                    )
+                    db.add(image)
+                else:
+                    image.jpeg = encrypted_jpeg
             db.commit()
+            self.last_commit_at = time.time()
+            self.last_commit_ms = round((time.perf_counter() - began) * 1000, 3)
             logger.info(
                 "Door crossing persisted camera=%s crossing=%s status=%s",
                 event["camera_id"],
@@ -402,7 +442,51 @@ class DoorZoneService:
         for event in expired:
             self.persist(event)
 
+    def backfill_previews(self):
+        """Copy retained legacy local photos without deleting or rewriting history."""
+        if self.store is None:
+            return
+        with self.factory() as db:
+            rows = db.scalars(
+                select(DoorCrossing)
+                .outerjoin(DoorFaceEvidence, DoorFaceEvidence.crossing_id == DoorCrossing.id)
+                .where(
+                    DoorFaceEvidence.crossing_id.is_(None), DoorCrossing.id > self.backfill_cursor
+                )
+                .order_by(DoorCrossing.id)
+                .limit(100)
+            ).all()
+            cursor = self.backfill_cursor
+            for row in rows:
+                if row.details.get("has_face_preview"):
+                    jpeg = self.store.evidence(row.id, row.company_id)
+                    if jpeg:
+                        db.add(
+                            DoorFaceEvidence(
+                                crossing_id=row.id,
+                                company_id=row.company_id,
+                                site_id=row.site_id,
+                                camera_id=row.camera_id,
+                                captured_at=row.occurred_at,
+                                jpeg=self.store.cipher.encrypt(jpeg),
+                            )
+                        )
+                cursor = row.id
+            db.commit()
+            self.backfill_cursor = cursor
+
     def start(self):
+        if self.journal is not None:
+            with self.lock:
+                for event in self.journal.load():
+                    self.outbox.setdefault(event["id"], event)
+                if self.journal.errors:
+                    self.journal_error = (
+                        "Unreadable durable events retained; inspect vault key/storage"
+                    )
+                    logger.error(
+                        "Door durable replay unreadable count=%s", len(self.journal.errors)
+                    )
         try:
             self.refresh()
         except Exception as error:
@@ -413,6 +497,7 @@ class DoorZoneService:
 
     def shutdown(self):
         self.stop.set()
+        self.wake.set()
         if self.thread.is_alive():
             self.thread.join(timeout=4)
         if self.outbox:
@@ -432,6 +517,8 @@ class DoorZoneService:
                     self.persist(event)
                     with self.lock:
                         if self.outbox.get(identifier) is event:
+                            if self.journal is not None:
+                                self.journal.remove(identifier)
                             self.outbox.pop(identifier, None)
                         self.retry_counts.pop(identifier, None)
                 except Exception as error:
@@ -458,6 +545,7 @@ class DoorZoneService:
                 try:
                     self.refresh()
                     self.expire_pending()
+                    self.backfill_previews()
                 except Exception as error:
                     errors.append("Door config/expiry storage unavailable; retrying")
                     logger.error("Door maintenance retry error_type=%s", type(error).__name__)
@@ -465,4 +553,5 @@ class DoorZoneService:
             self.error = "; ".join(sorted(set(errors))) if errors else None
             if self.stop.is_set() and errors:
                 break
-            self.stop.wait(0.1)
+            self.wake.wait(0.05 if not errors else 0.25)
+            self.wake.clear()

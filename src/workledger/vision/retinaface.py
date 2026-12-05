@@ -4,14 +4,17 @@ import math
 
 import cv2
 import numpy as np
-import onnxruntime as ort
+
+from .providers import detector_session
 
 
 class RetinaFaceONNX:
     def __init__(self, path, options=None, size=640):
-        self.model = ort.InferenceSession(
-            str(path), sess_options=options, providers=["CPUExecutionProvider"]
-        )
+        if options is None:
+            import onnxruntime as ort
+
+            options = ort.SessionOptions()
+        self.model, self.provider_info = detector_session(path, options, "retinaface", size)
         inputs = self.model.get_inputs()
         if (
             len(inputs) != 1

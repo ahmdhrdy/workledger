@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     String,
     Text,
@@ -286,3 +287,13 @@ class DoorCrossing(Base):
         ForeignKey("source_events.id"), nullable=True, unique=True
     )
     details: Mapped[dict] = mapped_column(JSON)
+
+
+class DoorFaceEvidence(Base):
+    __tablename__ = "door_face_evidence"
+    crossing_id: Mapped[str] = mapped_column(ForeignKey("door_crossings.id"), primary_key=True)
+    company_id: Mapped[str] = mapped_column(ForeignKey("companies.id"), index=True)
+    site_id: Mapped[str] = mapped_column(ForeignKey("sites.id"), index=True)
+    camera_id: Mapped[str] = mapped_column(ForeignKey("cameras.id"), index=True)
+    captured_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    jpeg: Mapped[bytes] = mapped_column(LargeBinary)

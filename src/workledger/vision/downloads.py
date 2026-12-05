@@ -100,8 +100,9 @@ def install(directory, progress=lambda message: None):
     progress("Local face models found; person/body model downloads verified")
 
 
-def missing(directory):
-    return [name for name in REQUIRED if not (Path(directory) / name).is_file()]
+def missing(directory, person_detection=True):
+    required = REQUIRED if person_detection else [FACE_DETECT, FACE_RECOGNIZE]
+    return [name for name in required if not (Path(directory) / name).is_file()]
 
 
 if __name__ == "__main__":

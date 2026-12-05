@@ -11,6 +11,7 @@ from test_door_zones import door_client as door_client
 from test_door_zones import feed
 from test_preview import analysis, frame, scene
 
+from workledger.models import DoorFaceEvidence
 from workledger.vision.door_crossing import DoorCrossingEngine
 from workledger.vision.preview import PreviewTracker
 
@@ -94,11 +95,9 @@ def test_unknown_and_employee_crossings_keep_private_encrypted_face_previews(doo
         assert response.status_code == 200 and response.content == jpeg
         assert response.headers["cache-control"] == "no-store"
         assert runtime.store.evidence(current["id"], "another-company") is None
-        with runtime.store.db() as db:
-            stored = db.execute(
-                "SELECT jpeg FROM evidence WHERE event_id=?", (current["id"],)
-            ).fetchone()[0]
-            assert stored != jpeg  # ciphertext at rest
+        with client.app.state.session_factory() as db:
+            stored = db.get(DoorFaceEvidence, current["id"]).jpeg
+            assert stored != jpeg
         assert (
             client.get(row["face_preview_url"].replace(current["id"], "missing")).status_code == 404
         )
@@ -168,7 +167,9 @@ def test_unknown_traversal_uses_recent_face_even_when_destination_has_no_face(do
     assert row["employee_name"] is None and client.get(row["face_preview_url"]).content == jpeg
 
 
-def test_image_storage_failure_does_not_drop_attendance(door_client, monkeypatch):
+def test_legacy_vault_image_failure_does_not_drop_business_image_or_attendance(
+    door_client, monkeypatch
+):
     client, camera, person = door_client
     runtime, cfg = configure(client, camera)
 
@@ -179,4 +180,4 @@ def test_image_storage_failure_does_not_drop_attendance(door_client, monkeypatch
     event = {**make_event(cfg, person), "face_jpeg": b"test-image"}
     runtime.doors.persist(event)
     row = client.get(f"/api/v1/local/cameras/{camera}/door-crossings").json()[0]
-    assert row["status"] == "confirmed" and row["face_preview_url"] is None
+    assert row["status"] == "confirmed" and row["face_preview_url"] is not None

@@ -23,7 +23,7 @@ from .face_engine import MODEL_REVISION, model_identity
 from .flow import Flow
 from .gallery_index import GalleryIndex
 from .inference import Inference
-from .presentation import detection_overlay
+from .presentation import detection_overlay, next_revision
 from .preview import PreviewTracker
 from .store import LocalStore
 from .tracking import Tracker, portal_ready
@@ -92,7 +92,7 @@ class VisionRuntime:
         self.doors.start()
         self.thread.start()
         self.door_thread.start()
-        if not missing(self.settings.model_dir):
+        if not missing(self.settings.model_dir, self.settings.person_detection_enabled):
             threading.Thread(target=self.load_model, daemon=True).start()
         for identifier in self.store.camera_ids():
             config = self.store.camera(identifier)
@@ -142,6 +142,7 @@ class VisionRuntime:
                                 visual_tracking_at=frame["at"],
                                 visual_tracking_ms=result["tracking_ms"],
                                 visual_people=result["people"],
+                                people=result["people"],
                                 visual_tracking_error=False,
                             )
                 except Exception as error:
@@ -159,7 +160,7 @@ class VisionRuntime:
                     1
                     / max(
                         self.settings.visual_tracking_fps,
-                        min(getattr(self.settings, "live_fps", 10), 15),
+                        min(getattr(self.settings, "live_fps", 15), 20),
                     )
                     - (time.monotonic() - began),
                 )
@@ -172,7 +173,10 @@ class VisionRuntime:
             self.model_state = "loading"
             try:
                 self.model = Inference(self.settings)
-                self.model_state, self.model_message = "ready", "CPU models loaded"
+                self.model_state, self.model_message = (
+                    "ready",
+                    "Models loaded; AdaFace uses FP32 CPU. See model providers for detector execution.",
+                )
             except Exception:
                 self.model_state, self.model_message = (
                     "error",
@@ -211,7 +215,9 @@ class VisionRuntime:
             )
             self.flows[identifier] = Flow()
             self.preview_trackers[identifier] = PreviewTracker(
-                min_hits=getattr(self.settings, "preview_min_hits", 3)
+                min_hits=getattr(self.settings, "preview_min_hits", 1),
+                tracking_width=self.settings.preview_tracking_width,
+                detector_ttl=self.settings.preview_detector_ttl,
             )
             self.refresh_times[identifier] = deque()
             self.recognition_counts[identifier] = Counter(
@@ -220,6 +226,33 @@ class VisionRuntime:
             self.states[identifier] = {"state": "connecting", "message": "Opening RTSP over TCP"}
             config["enabled"] = True
             self.store.put_camera(identifier, config)
+            worker = self.workers[identifier]
+        if getattr(self.settings, "camera_time_sync", True) and self.settings.mode != "test":
+            threading.Thread(
+                target=self._sync_camera_clock,
+                args=(identifier, dict(config), worker),
+                name="camera-clock",
+                daemon=True,
+            ).start()
+
+    def _sync_camera_clock(self, identifier, config, worker):
+        from .camera_clock import sync_clock
+
+        with self.lock:
+            self.states.setdefault(identifier, {})["camera_clock_sync"] = {"status": "syncing"}
+        try:
+            result = sync_clock(config)
+        except Exception as error:
+            result = {"status": "failed", "error_type": type(error).__name__}
+        with self.lock:
+            if self.workers.get(identifier) is worker:
+                self.states.setdefault(identifier, {})["camera_clock_sync"] = result
+        logger.info(
+            "Camera clock camera=%s status=%s method=%s",
+            identifier,
+            result["status"],
+            result.get("method", "none"),
+        )
 
     def disconnect(self, identifier, disable=True):
         with self.lock:
@@ -350,7 +383,9 @@ class VisionRuntime:
                     self.flows[camera] = Flow()
                     self.overlays.pop(camera, None)
                     self.preview_trackers[camera] = PreviewTracker(
-                        min_hits=getattr(self.settings, "preview_min_hits", 3)
+                        min_hits=getattr(self.settings, "preview_min_hits", 1),
+                        tracking_width=self.settings.preview_tracking_width,
+                        detector_ttl=self.settings.preview_detector_ttl,
                     )
                     self.preview_frames.pop(camera, None)
         try:
@@ -506,7 +541,9 @@ class VisionRuntime:
                         self.flows[camera_id] = Flow()
                         self.overlays.pop(camera_id, None)
                         self.preview_trackers[camera_id] = PreviewTracker(
-                            min_hits=getattr(self.settings, "preview_min_hits", 3)
+                            min_hits=getattr(self.settings, "preview_min_hits", 1),
+                            tracking_width=self.settings.preview_tracking_width,
+                            detector_ttl=self.settings.preview_detector_ttl,
                         )
                     config["identity_day"] = day
                 self.last_daily_purge = current
@@ -815,6 +852,8 @@ class VisionRuntime:
                             name += " (tracking)"
                         # The browser draws Unicode labels at readable CSS size.
                         track.latest["display_name"] = name
+                        if track.is_locked:
+                            track.locked_employee_name = name
                     if not full_refresh:
                         self.states[identifier]["tracking_ms"] = round(
                             (time.perf_counter() - began) * 1000, 1
@@ -894,8 +933,14 @@ class VisionRuntime:
                         self.overlays[identifier] = {
                             "source_jpeg": frame.get("native_jpeg", frame["jpeg"]),
                             "at": frame["at"],
-                            "revision": time.monotonic_ns(),
+                            "revision": next_revision(),
                             "stage": "complete",
+                            "suppressed_faces": getattr(active_tracker, "suppressed_faces", []),
+                            "background_hotspots": active_tracker.face_proposal_guard.regions(
+                                frame["at"]
+                            )
+                            if hasattr(active_tracker, "face_proposal_guard")
+                            else [],
                             "labels": labels,
                             "persons": [
                                 {
@@ -973,7 +1018,9 @@ class VisionRuntime:
                                 {
                                     "inference_ms": elapsed_ms,
                                     "model_stages_ms": self.model.timings,
-                                    "detected_people": len(tracks),
+                                    "detected_people": self.states[identifier].get(
+                                        "visual_people", 0
+                                    ),
                                     "people_count_at": frame["at"],
                                 }
                                 if full_refresh
@@ -981,7 +1028,6 @@ class VisionRuntime:
                             ),
                             processing_mode="model" if full_refresh else "tracking",
                             frame_age_ms=round((time.time() - frame["at"]) * 1000, 1),
-                            people=len(tracks),
                             recognized=sum(t.is_locked and t.association_reliable for t in tracks),
                             last_inference=frame["at"],
                         )

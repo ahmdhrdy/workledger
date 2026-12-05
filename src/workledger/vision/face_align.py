@@ -85,20 +85,44 @@ def landmark_geometry(landmark, box):
 
 
 def live_geometry(landmark, box):
-    """Size-independent upright five-point sanity gate for live detections."""
-    points, bounds = np.asarray(landmark, float), np.asarray(box, float)
-    if (
-        points.shape != (5, 2)
-        or bounds.shape != (4,)
-        or not np.isfinite(points).all()
-        or not np.isfinite(bounds).all()
-    ):
+    """Fast live-only anatomy in the eye-aligned frame; enrollment is unchanged."""
+    from math import hypot
+
+    try:
+        points = np.asarray(landmark, dtype=float)
+        bounds = np.asarray(box, dtype=float)
+        if (
+            points.shape != (5, 2)
+            or bounds.shape != (4,)
+            or not np.isfinite(points).all()
+            or not np.isfinite(bounds).all()
+        ):
+            return False
+        x1, y1, x2, y2 = bounds
+        width, height = x2 - x1, y2 - y1
+        if min(width, height) <= 0 or not 0.55 <= width / height <= 1.50:
+            return False
+        (lx, ly), (rx, ry), (nx, ny), (ml_x, ml_y), (mr_x, mr_y) = points
+        dx, dy = rx - lx, ry - ly
+        eye_distance = hypot(dx, dy)
+        if eye_distance < 0.10 * width:
+            return False
+        for x, y in points:
+            if (
+                not x1 - 0.25 * width <= x <= x2 + 0.25 * width
+                or not y1 - 0.25 * height <= y <= y2 + 0.25 * height
+            ):
+                return False
+
+        # Projection avoids square roots/rotations and tolerates camera roll.
+        def vertical(x, y):
+            return (y - ly) * dx - (x - lx) * dy
+
+        nose = vertical(nx, ny)
+        if not nose > max(vertical(lx, ly), vertical(rx, ry)):
+            return False
+        if not min(vertical(ml_x, ml_y), vertical(mr_x, mr_y)) > nose:
+            return False
+        return True
+    except (ValueError, TypeError, IndexError, ZeroDivisionError):
         return False
-    width, height = bounds[2:] - bounds[:2]
-    if min(width, height) <= 0 or not 0.60 <= width / height <= 1.50:
-        return False
-    return bool(
-        np.all(points >= bounds[:2])
-        and np.all(points <= bounds[2:])
-        and max(points[0, 1], points[1, 1]) < points[2, 1] < min(points[3, 1], points[4, 1])
-    )

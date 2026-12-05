@@ -25,14 +25,25 @@ type Status = {
 };
 export default function DoorwayMonitor<T extends Camera>({
   cameras,
+  siteId,
   canManage,
   editZones,
 }: {
   cameras: T[];
+  siteId: string;
   canManage: boolean;
   editZones: (camera: T) => void;
 }) {
   const [selected, setSelected] = useState("");
+  useEffect(() => {
+    try {
+      setSelected(
+        localStorage.getItem(`workledger.door-camera.${siteId}`) || "",
+      );
+    } catch {
+      setSelected("");
+    }
+  }, [siteId]);
   const camera = cameras.find((c) => c.id === selected) || cameras[0];
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState("");
@@ -71,7 +82,17 @@ export default function DoorwayMonitor<T extends Camera>({
             Camera
             <select
               value={camera.id}
-              onChange={(e) => setSelected(e.target.value)}
+              onChange={(e) => {
+                setSelected(e.target.value);
+                try {
+                  localStorage.setItem(
+                    `workledger.door-camera.${siteId}`,
+                    e.target.value,
+                  );
+                } catch {
+                  /* Storage is optional. */
+                }
+              }}
             >
               {cameras.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -93,6 +114,15 @@ export default function DoorwayMonitor<T extends Camera>({
             Transition → B for IN, or the reverse for OUT, according to your
             saved direction.
           </p>
+          {status?.mode === "single" &&
+            status.single_direction === "camera" && (
+              <p className="note amber">
+                This area uses the camera designation. An Entry camera records
+                IN only; it cannot produce Last Out. Use a real Exit camera,
+                directional zones, or explicitly select inferred alternation for
+                both directions.
+              </p>
+            )}
           {error && (
             <p className="form-error" role="alert">
               Trigger diagnostics unavailable: {error}

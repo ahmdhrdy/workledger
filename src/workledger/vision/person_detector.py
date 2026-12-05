@@ -4,18 +4,19 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from .providers import detector_session
+
 
 class PersonDetector:
     def __init__(self, path, threads=2, threshold=0.55):
         options = ort.SessionOptions()
         options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(
-            str(path), sess_options=options, providers=["CPUExecutionProvider"]
-        )
+        self.session, self.provider_info = detector_session(path, options, "yolox", 416)
         self.input = self.session.get_inputs()[0].name
         self.height, self.width = self.session.get_inputs()[0].shape[2:]
         self.threshold = threshold
+        self.face_support_boxes = []
         grids, strides = [], []
         for stride in (8, 16, 32):
             grid = np.stack(
@@ -36,7 +37,10 @@ class PersonDetector:
         blob = np.ascontiguousarray(padded.transpose(2, 0, 1)[None], dtype=np.float32)
         output = self.session.run(None, {self.input: blob})[0][0]
         scores = output[:, 4] * output[:, 5]  # COCO class zero is person.
-        indices = np.flatnonzero((scores >= self.threshold) & (output[:, 5:].argmax(axis=1) == 0))
+        self.face_support_boxes = []
+        indices = np.flatnonzero(
+            (scores >= min(self.threshold, 0.25)) & (output[:, 5:].argmax(axis=1) == 0)
+        )
         if not len(indices):
             return []
         values = output[indices]
@@ -71,4 +75,5 @@ class PersonDetector:
                 if intersection / max(union, 1e-8) <= 0.45:
                     remaining.append((other, confidence))
             candidates = remaining
-        return result
+        self.face_support_boxes = [box for box, _ in result]
+        return [(box, score) for box, score in result if score >= self.threshold]

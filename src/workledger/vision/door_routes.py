@@ -2,10 +2,12 @@
 
 import base64
 import json
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from datetime import time as day_time
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, HTTPException, Response
+from fastapi import Depends, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -13,6 +15,7 @@ from workledger.domain import utc
 from workledger.models import (
     CameraDoorZone,
     DoorCrossing,
+    DoorFaceEvidence,
     DoorZoneVersion,
     Employee,
     EventReview,
@@ -152,6 +155,7 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
         limit: int = 100,
         before: str | None = None,
         page: bool = False,
+        day: date | None = None,
         runtime=Depends(local),
         user=Depends(current_user),
         db=Depends(db_dependency),
@@ -160,6 +164,16 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
         camera = camera_for(db, user, identifier)
         site = site_for(db, user, camera.site_id)
         scope = [DoorCrossing.camera_id == identifier, DoorCrossing.company_id == user.company_id]
+        if day is not None:
+            begin = datetime.combine(
+                day, day_time.fromisoformat(site.shift_start), ZoneInfo(site.timezone)
+            ) - timedelta(hours=4)
+            scope.extend(
+                [
+                    DoorCrossing.occurred_at >= begin,
+                    DoorCrossing.occurred_at < begin + timedelta(days=1),
+                ]
+            )
         query = (
             select(DoorCrossing, Employee.name, Employee.code)
             .outerjoin(Employee, Employee.id == DoorCrossing.employee_id)
@@ -261,6 +275,26 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
             }
         return result
 
+    @app.get("/api/v1/local/door-events")
+    def door_events(
+        request: Request,
+        site_id: str,
+        runtime=Depends(local),
+        user=Depends(current_user),
+        db=Depends(db_dependency),
+    ):
+        require_role(user, "admin", "hr")
+        site_for(db, user, site_id)
+        company = user.company_id
+        db.close()  # Never retain a transaction for a long-lived stream.
+        from .commit_stream import notifications
+
+        return StreamingResponse(
+            notifications(runtime.factory, company, site_id, request.is_disconnected),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.get("/api/v1/local/cameras/{identifier}/door-crossings/{crossing_id}/face")
     def crossing_face(
         identifier: str,
@@ -281,7 +315,19 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
         )
         if row is None or not row.details.get("has_face_preview"):
             raise HTTPException(404, "Face preview unavailable")
-        jpeg = runtime.store.evidence(row.id, user.company_id)
+        image = db.scalar(
+            select(DoorFaceEvidence).where(
+                DoorFaceEvidence.crossing_id == row.id,
+                DoorFaceEvidence.company_id == user.company_id,
+                DoorFaceEvidence.site_id == camera.site_id,
+                DoorFaceEvidence.camera_id == camera.id,
+            )
+        )
+        jpeg = (
+            runtime.store.cipher.decrypt(image.jpeg)
+            if image is not None
+            else runtime.store.evidence(row.id, user.company_id)
+        )
         if not jpeg:
             raise HTTPException(404, "Face preview expired or unavailable")
         return Response(

@@ -91,8 +91,8 @@ def test_unknown_arrival_is_pending_then_face_lock_confirms_same_event():
 def test_single_direction_rules(rule, role, expected):
     engine, cfg = DoorCrossingEngine(), single()
     cfg.update(single_direction=rule, camera_role=role)
-    for at in (1, 1.2):
-        result = engine.observe("camera", cfg, [observe(0.15, at)], at)
+    result = engine.observe("camera", cfg, [observe(0.15, 1)], 1)
+    assert engine.observe("camera", cfg, [observe(0.15, 1.2)], 1.2) == []
     assert result[0]["kind"] == expected
 
 
@@ -165,27 +165,14 @@ def test_adaptive_anchor_stays_on_visible_torso_and_does_not_guess_hidden_feet()
     assert 0.2 <= occluded["adaptive"][1] <= 0.5
 
 
-def test_count_excludes_face_only_duplicates_and_stale_bodies_but_keeps_stationary():
+def test_count_uses_active_faces_not_body_presence():
     preview = PreviewTracker()
-
-    def entity(box, face=None, detected=10, body=True):
-        return {
-            "box": np.array(box, float),
-            "face": face,
-            "person_detected": body,
-            "detected_at": detected,
-            "body_tracked_at": 10,
-        }
-
-    preview.entities = {
-        1: entity([10, 10, 100, 200]),
-        2: entity([11, 10, 101, 200]),
-        3: entity([200, 10, 300, 200]),
-        4: entity([400, 10, 450, 80], body=False),
-        5: entity([500, 10, 600, 200], detected=7),
-    }
-    assert preview.active_people(10) == 2
-    assert preview.active_people(10.3) == 0
+    source = frame(scene(), 10)
+    metadata = analysis(source)
+    metadata["persons"][0]["person_detected"] = False
+    preview.render(source, metadata)
+    assert preview.active_people(10) == 1
+    assert preview.active_people(10.31) == 0
 
 
 def test_yolox_filters_weak_skinny_and_duplicate_boxes_without_motion_requirement():
@@ -223,4 +210,4 @@ def test_new_analysis_refreshes_body_presence_and_face_evidence_metadata():
     metadata = analysis(frame(scene(), 10.4))
     metadata["persons"][0]["person_detected"] = False
     preview.render(frame(scene(), 10.4), metadata)
-    assert preview.active_people(10.4) == 0
+    assert preview.active_people(10.4) == 1

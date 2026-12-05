@@ -1,8 +1,20 @@
 """Low-cost preview publication independent of recognition/attendance confirmation."""
 
+import threading
 import time
 
 from .tracking import iou
+
+_revision = 0
+_revision_lock = threading.Lock()
+
+
+def next_revision():
+    """Strictly increasing even where monotonic_ns has coarse clock ticks."""
+    global _revision
+    with _revision_lock:
+        _revision = max(_revision + 1, time.monotonic_ns())
+        return _revision
 
 
 def detection_overlay(frame, people, tracker, names, stage):
@@ -119,6 +131,10 @@ def detection_overlay(frame, people, tracker, names, stage):
         "source_jpeg": frame["jpeg"],
         "persons": persons,
         "labels": labels,
-        "revision": time.monotonic_ns(),
+        "revision": next_revision(),
         "stage": stage,
+        "suppressed_faces": getattr(tracker, "suppressed_faces", []),
+        "background_hotspots": tracker.face_proposal_guard.regions(frame["at"])
+        if hasattr(tracker, "face_proposal_guard")
+        else [],
     }

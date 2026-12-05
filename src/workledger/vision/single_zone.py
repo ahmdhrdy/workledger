@@ -51,7 +51,8 @@ def observe_single(engine, camera, config, observations, at, polygons):
             zone=region,
             verification=engine.verification_reason(observation, at),
         )
-        if (
+        instant = inside and engine.verified(observation, at)
+        if not instant and (
             state["hits"] < config["inertia"]
             or at - state["since"] + 1e-6 < config["stable_ms"] / 1000
         ):

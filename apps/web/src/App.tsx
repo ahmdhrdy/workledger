@@ -435,6 +435,16 @@ export default function App() {
     }, 10000);
     return () => clearInterval(timer);
   }, [siteId, day, workspace, modal, review, busy]);
+  useEffect(() => {
+    if (!workspace || !siteId || !["admin", "hr"].includes(workspace.user.role))
+      return;
+    const stream = new EventSource(
+      `/api/v1/local/door-events?site_id=${encodeURIComponent(siteId)}`,
+    );
+    stream.onmessage = () =>
+      window.dispatchEvent(new Event("workledger:door-events"));
+    return () => stream.close();
+  }, [workspace, siteId]);
   // Attendance reads are independent of the slower workspace/approval requests.
   useEffect(() => {
     if (!workspace || !siteId || !day) return;

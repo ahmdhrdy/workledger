@@ -52,6 +52,7 @@ class Track:
     identity_state: str = "UNIDENTIFIED"
     is_locked: bool = False
     locked_employee_id: str | None = None
+    locked_employee_name: str | None = None
     identity_votes: deque = field(default_factory=lambda: deque(maxlen=5))
     conflict_votes: deque = field(default_factory=lambda: deque(maxlen=4))
     last_vote_at: float = -1e9
@@ -93,6 +94,7 @@ class Tracker:
                 "_association_ambiguous",
                 "_association_reliable",
                 "_visual_continuity",
+                "_body_identity_verified",
             ):
                 person.pop(key, None)
         hints = {
@@ -192,7 +194,21 @@ class Tracker:
                 continue
             continuous = track.id in hints and iou(person["box"], hints[track.id]["box"]) >= 0.5
             recovered = at - track.seen > 1.5 and not continuous
+            if (
+                track.is_locked
+                and (recovered or track.needs_reverification)
+                and person.get("person_detected")
+                and appearance
+                and person.get("body") is None
+            ):
+                appearance(person)
+            body_verified = bool(
+                track.is_locked
+                and person.get("person_detected")
+                and cosine(track.body_vector, person.get("body")) >= 0.88
+            )
             person.update(
+                _body_identity_verified=body_verified,
                 _track_id=track.id,
                 _association_reliable=True,
                 _association_ambiguous=False,
@@ -233,6 +249,11 @@ class Tracker:
                         _association_reliable=True,
                         _association_ambiguous=False,
                         _recovered=True,
+                        _body_identity_verified=(
+                            track.is_locked
+                            and person.get("person_detected", False)
+                            and cosine(track.body_vector, person.get("body")) >= 0.88
+                        ),
                     )
                     continue
             self.counter += 1
@@ -282,6 +303,12 @@ class Tracker:
             if track.recovered or not track.association_reliable or track.identity_conflict:
                 track.last_side, track.crossing_at = None, 0
                 track.needs_reverification = True
+            if (
+                person.get("_body_identity_verified")
+                and track.association_reliable
+                and not track.identity_conflict
+            ):
+                track.needs_reverification = False
             track.transition_reason = (
                 "RECOVERED"
                 if track.recovered
@@ -368,6 +395,7 @@ class Tracker:
                 )
                 track.score = track.display_score
             result.append(track)
+        result = self._bind_face_locks_to_bodies(result, at)
         # Enforce one visible owner per locked employee. Keep memory but withhold attribution.
         owners = {}
         for track in result:
@@ -379,6 +407,82 @@ class Tracker:
                     track.association_reliable = False
                     track.needs_reverification = True
         return result
+
+    def _bind_face_locks_to_bodies(self, result, at):
+        """Transfer a fresh face verification only to one uniquely containing body."""
+        removed = set()
+        bodies = [t for t in result if t.latest.get("person_detected")]
+        for face in result:
+            box = face.latest.get("face_box")
+            if (
+                face.latest.get("person_detected")
+                or not face.is_locked
+                or box is None
+                or abs(face.verified_at - at) > 1e-6
+            ):
+                continue
+            center = (np.asarray(box[:2]) + box[2:]) / 2
+            candidates = []
+            for body in bodies:
+                x1, y1, x2, y2 = body.box
+                existing_face = body.latest.get("face_box")
+                if existing_face is not None and iou(existing_face, box) < 0.5:
+                    continue
+                if (
+                    x1 <= center[0] <= x2
+                    and y1 - (y2 - y1) * 0.1 <= center[1] <= y1 + (y2 - y1) * 0.75
+                    and (not body.is_locked or body.locked_employee_id == face.locked_employee_id)
+                ):
+                    candidates.append(body)
+            if len(candidates) != 1:
+                continue
+            body = candidates[0]
+            # A second face on this body makes containment unsafe.
+            competitors = [
+                other
+                for other in result
+                if other.id != face.id
+                and other.latest.get("face_box") is not None
+                and other.id != body.id
+                and iou(other.box, body.box) > 0.15
+            ]
+            if competitors:
+                continue
+            for attribute in (
+                "employee_id",
+                "display_employee_id",
+                "locked_employee_id",
+                "locked_employee_name",
+                "is_locked",
+                "identity_state",
+                "display_score",
+                "display_until",
+                "verified_at",
+                "locked_face_vector",
+                "attendance_employee_id",
+                "attendance_verified_at",
+                "hits",
+            ):
+                setattr(body, attribute, getattr(face, attribute))
+            body.needs_reverification = False
+            for attribute in (
+                "face_box",
+                "face_kps",
+                "preview_face_box",
+                "detection_score",
+                "face_vector",
+                "yaw_ratio",
+                "score",
+                "method",
+            ):
+                if attribute in face.latest:
+                    body.latest[attribute] = face.latest[attribute]
+            body.transition_reason = "FACE_LOCK_BOUND_TO_BODY"
+            removed.add(face.id)
+        for identifier in removed:
+            self.tracks.pop(identifier, None)
+            self.recovery.entries.pop(identifier, None)
+        return [t for t in result if t.id not in removed]
 
 
 class BodyGallery:

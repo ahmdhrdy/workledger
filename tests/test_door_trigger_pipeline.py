@@ -35,13 +35,14 @@ def test_temporary_to_authoritative_ids_keep_door_path_without_transferring_iden
     assert preview.door_observations(1.2, 3)[0]["track_id"] == original["track_id"]
 
 
-def test_face_only_detection_never_supplies_a_reliable_foot_anchor():
+def test_face_only_detection_supplies_reliable_head_height_anchor():
     preview = PreviewTracker()
     source = frame(scene(), 1)
     metadata = analysis(source)
     metadata["persons"][0]["person_detected"] = False
     preview.render(source, metadata)
-    assert not preview.door_observations(1, 3)[0]["reliable"]
+    assert preview.door_observations(1, 3)[0]["reliable"]
+    assert preview.door_observations(1, 3)[0]["anchor_source"] == "face_bottom"
 
 
 def test_ambiguous_identity_geometry_is_recorded_for_review_not_attendance():

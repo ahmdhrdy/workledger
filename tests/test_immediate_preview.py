@@ -103,7 +103,7 @@ def test_same_frame_detection_then_match_updates_label_without_next_frame():
     person = {"box": [10, 10, 100, 100], "face_box": [10, 10, 100, 100], "detection_score": 0.9}
     raw = detection_overlay(source, [person], tracker, {"one": "Employee"}, "detected")
     result = preview.render(source, raw)
-    assert result["labels"] == []  # First unmatched rectangle is display-filtered.
+    assert result["labels"][0]["name"] == "Scanning..."  # No multi-pass display delay.
     person.update(employee_id="one", method="face", score=0.6)
     tracker.update([person], source["at"])
     match = detection_overlay(source, [person], tracker, {"one": "Employee"}, "matched")

@@ -66,7 +66,7 @@ def test_geometry_accepts_45_pixel_face_and_rejects_non_anatomical_points():
     bad = np.array(good)
     bad[2] = [22, 5]
     assert not live_geometry(bad, box)
-    bad[2] = [50, 24]
+    bad[2] = [90, 24]
     assert not live_geometry(bad, box)
 
 
@@ -105,17 +105,17 @@ def test_locked_track_does_not_call_alignment_or_embedding_again():
     model.engine.get_embedding = fail
     people = model.analyze(image, [], tracker=tracker, at=1.2, matcher=matcher)
     assert people[0]["employee_id"] == "one" and people[0]["recognition_skipped"]
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
-def test_three_detector_sources_required_even_for_new_lock_but_hold_survives_miss():
+def test_validated_detection_is_visible_on_first_source_and_hold_survives_miss():
     preview = PreviewTracker(min_hits=3)
     for index, at in enumerate((1, 1.1, 1.2)):
         source = frame(scene(), at)
         metadata = analysis(source)
         metadata["persons"][0]["label"].update(employee_id="one", locked=True, confirmed=True)
         result = preview.render(source, metadata)
-        assert bool(result["labels"]) == (index == 2)
+        assert result["labels"]
     missing = frame(scene(), 1.3)
     result = preview.render(missing, analysis(missing, []))
     assert result["labels"] and result["labels"][0]["employee_id"] == "one"

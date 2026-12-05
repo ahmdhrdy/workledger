@@ -3,7 +3,7 @@ import json
 import threading
 import time
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as day_time
 from typing import Literal
 from uuid import UUID, uuid4
@@ -169,8 +169,11 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                 "identity_policy": "sticky_per_track",
             },
             "model_state": runtime.model_state,
+            "providers": getattr(runtime.model, "provider_info", {}) if runtime.model else {},
             "message": runtime.model_message,
-            "missing_models": downloads.missing(settings.model_dir),
+            "missing_models": downloads.missing(
+                settings.model_dir, settings.person_detection_enabled
+            ),
             "model_id": runtime.model_id,
             "gallery_generations": [
                 {
@@ -189,12 +192,27 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
             "models": [
                 "RetinaFace ResNet50 face detector",
                 "AdaFace IR50 MS1MV2 recognition",
-                "YOLOX-Nano person detector",
-                "OpenVINO body re-identification",
-            ],
-            "device": "CPU",
+            ]
+            + (
+                ["YOLOX-Nano person detector", "OpenVINO body re-identification"]
+                if settings.person_detection_enabled
+                else []
+            ),
+            "person_detection_enabled": settings.person_detection_enabled,
+            "count_source": "active_face_tracks",
+            "device": "CoreML detectors + CPU AdaFace"
+            if runtime.model
+            and any(
+                "CoreMLExecutionProvider" in value.get("executing", [])
+                for value in getattr(runtime.model, "provider_info", {}).values()
+            )
+            else "CPU",
             "inference_threads": settings.inference_threads,
             "inference_fps_limit": settings.inference_fps,
+            "live_fps": settings.live_fps,
+            "visual_tracking_fps": settings.visual_tracking_fps,
+            "preview_tracking_width": settings.preview_tracking_width,
+            "preview_detector_ttl": settings.preview_detector_ttl,
             "portal_fps_limit": settings.portal_inference_fps,
             "face_threshold": settings.face_threshold,
             "side_face_threshold": settings.side_face_threshold,
@@ -214,7 +232,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
     @app.post("/api/v1/local/models/load")
     def load_models(runtime=Depends(local), user=Depends(current_user)):
         require_role(user, "admin")
-        if downloads.missing(settings.model_dir):
+        if downloads.missing(settings.model_dir, settings.person_detection_enabled):
             raise HTTPException(
                 409, "Run the model installer from scripts/install-models.ps1 first"
             )
@@ -225,7 +243,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
     def list_cameras(
         site_id: str, runtime=Depends(local), user=Depends(current_user), db=Depends(db_dependency)
     ):
-        site_for(db, user, site_id)
+        selected_site = site_for(db, user, site_id)
         cameras = db.scalars(
             select(Camera)
             .where(
@@ -265,6 +283,9 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                     **safe,
                     "has_password": bool(config.get("password")),
                     **runtime.state(camera.id),
+                    "server_time": datetime.now(UTC).isoformat(),
+                    "timestamp_source": "server",
+                    "site_timezone": selected_site.timezone,
                 }
             )
         return result
@@ -367,11 +388,16 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
         user=Depends(current_user),
         db=Depends(db_dependency),
     ):
-        camera_for(db, user, identifier)
+        camera = camera_for(db, user, identifier)
+        selected_site = site_for(db, user, camera.site_id)
         with runtime.lock:
             preview = runtime.preview_trackers.get(identifier)
             if preview is None:
-                preview = PreviewTracker(min_hits=settings.preview_min_hits)
+                preview = PreviewTracker(
+                    min_hits=settings.preview_min_hits,
+                    tracking_width=settings.preview_tracking_width,
+                    detector_ttl=settings.preview_detector_ttl,
+                )
                 runtime.preview_trackers[identifier] = preview
         # A running preview worker publishes an immutable frame/geometry pair.
         # HTTP never waits for optical flow or replay of delayed detections.
@@ -385,7 +411,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
         elif raw or worker_running:
             frame = runtime.latest_frame(identifier)
             overlay = None
-            result = {"labels": [], "people": -1, "analysis_age_ms": -1, "tracking_ms": 0}
+            result = {"labels": [], "people": 0, "analysis_age_ms": -1, "tracking_ms": 0}
         else:
             # Test/embedded runtimes that have not started their worker.
             with preview.lock:
@@ -407,6 +433,8 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
             media_type="image/jpeg",
             headers={
                 "X-Captured-At": str(timestamp),
+                "X-Server-Time": datetime.now(UTC).isoformat(),
+                "X-Site-Timezone": selected_site.timezone,
                 "X-Preview-Revision": frame_key,
                 "X-People-Count": str(result["people"]),
                 "X-Analysis-Age-Ms": str(result["analysis_age_ms"]),
@@ -735,7 +763,26 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                 SourceEvent.id == identifier, SourceEvent.company_id == user.company_id
             )
         )
-        jpeg = runtime.store.evidence(identifier, user.company_id) if source else None
+        from workledger.models import DoorFaceEvidence
+
+        image = (
+            db.scalar(
+                select(DoorFaceEvidence).where(
+                    DoorFaceEvidence.crossing_id == identifier,
+                    DoorFaceEvidence.company_id == user.company_id,
+                    DoorFaceEvidence.site_id == source.site_id,
+                )
+            )
+            if source
+            else None
+        )
+        jpeg = (
+            runtime.store.cipher.decrypt(image.jpeg)
+            if image is not None
+            else runtime.store.evidence(identifier, user.company_id)
+            if source
+            else None
+        )
         if not jpeg:
             raise HTTPException(404, "Evidence is unavailable or its retention period has expired")
         return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})

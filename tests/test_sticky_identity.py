@@ -113,14 +113,14 @@ def test_recovery_expires_and_cannot_assign_one_identity_twice():
     assert new.id != old.id and not new.is_locked
 
 
-def test_identity_switch_needs_four_strong_frontal_votes_and_never_downgrades():
+def test_live_body_identity_never_switches_even_after_strong_conflicting_votes():
     tracker = Tracker()
     track = lock(tracker)
     for at in (2, 2.2, 2.4):
         track = step(tracker, [observation("two", score=0.9)], at)[0]
         assert track.employee_id == "one" and track.needs_reverification
     track = step(tracker, [observation("two", score=0.9)], 2.6)[0]
-    assert track.employee_id == "two" and track.is_locked
+    assert track.employee_id == "one" and track.is_locked
 
 
 def test_ambiguous_association_withholds_locked_identity():
@@ -168,7 +168,9 @@ def test_locked_preview_stays_green_and_label_survives_missing_face():
     metadata["persons"][0]["face_box"] = None
     tracker.face_memory.clear()
     result = tracker.render(frame(scene(), source["at"] + 1.1), metadata)
-    assert result["labels"][0]["width"] > 0 and result["labels"][0]["name"] == "Employee"
+    assert (
+        result["labels"][0]["width"] == 0 and result["labels"][0]["name"] == "Employee"
+    )  # lock survives; expired face rectangle does not
 
 
 def test_preview_does_not_double_count_reassigned_overlapping_id():

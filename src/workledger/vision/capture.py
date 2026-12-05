@@ -117,7 +117,7 @@ def capture_process(config, output, stop):
                 cadence = FrameCadence()
                 reader = LatestRTSPReader(capture, stop)
                 while not stop.is_set():
-                    if not cadence.ready(time.monotonic(), min(config.get("live_fps", 10), 15)):
+                    if not cadence.ready(time.monotonic(), min(config.get("live_fps", 15), 20)):
                         stop.wait(0.002)
                         continue
                     now, native, decoded_fps = reader.latest()

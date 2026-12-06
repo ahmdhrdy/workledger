@@ -1507,3 +1507,60 @@
   color: #52665d;
   font-size: 11px;
 }
+
+.capture-enrollment-dialog {
+  width: min(620px, calc(100vw - 32px));
+  max-height: 90vh;
+  overflow: auto;
+  border: 1px solid #dce6df;
+  border-radius: 14px;
+  padding: 24px;
+  color: #264d3a;
+  box-shadow: 0 20px 70px #0004;
+}
+.capture-enrollment-dialog::backdrop {
+  background: #10291c99;
+}
+.capture-enrollment-dialog form {
+  display: grid;
+  gap: 14px;
+}
+.capture-enrollment-dialog label {
+  display: grid;
+  gap: 6px;
+}
+.capture-enrollment-dialog input:not([type="checkbox"]),
+.capture-enrollment-dialog select {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid #cad8ce;
+  border-radius: 6px;
+}
+.capture-enrollment-previews {
+  display: flex;
+  justify-content: center;
+  gap: 24px;
+}
+.capture-enrollment-previews figure {
+  margin: 0;
+  text-align: center;
+}
+.capture-enrollment-previews img {
+  border-radius: 8px;
+  object-fit: cover;
+}
+.capture-enrollment-previews figcaption {
+  font-size: 12px;
+  margin-top: 5px;
+}
+.capture-enrollment-dialog .capture-enrollment-check {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.capture-enrolled-badge {
+  display: block;
+  color: #087747;
+  margin-top: 7px;
+  font-weight: 600;
+}

@@ -24,6 +24,10 @@ class PoseAdaptiveMatcher:
             if np.any(norms < 1e-8):
                 raise ValueError("Gallery contains an empty embedding")
             self.matrix = self.matrix / norms
+        self.matrix = np.ascontiguousarray(self.matrix, dtype=np.float32)
+        self.ids.setflags(write=False)
+        self.matrix.setflags(write=False)
+        self.unique_ids, self.group_index = np.unique(self.ids, return_inverse=True)
         self.masked_threshold = masked_threshold
         self.frontal_threshold, self.frontal_margin = frontal_threshold, frontal_margin
         self.side_threshold, self.side_margin = side_threshold, side_margin
@@ -36,13 +40,9 @@ class PoseAdaptiveMatcher:
         if not len(self.ids):
             return None, 0.0, 0.0
         similarities = self.matrix @ (vector / norm)
-        scores = sorted(
-            (
-                (float(similarities[self.ids == employee].max()), employee)
-                for employee in np.unique(self.ids)
-            ),
-            reverse=True,
-        )
+        grouped = np.full(len(self.unique_ids), -np.inf, dtype=np.float32)
+        np.maximum.at(grouped, self.group_index, similarities)
+        scores = sorted(zip(grouped.tolist(), self.unique_ids.tolist()), reverse=True)
         best, employee = scores[0]
         gap = best - (scores[1][0] if len(scores) > 1 else 0.0)
         threshold, margin = (

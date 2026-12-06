@@ -14,7 +14,9 @@ export type EnrollmentSample = {
   variant: string;
   source_name?: string;
   quality?: number;
-  detection_score?: number;
+  detection_score?: number | null;
+  status?: string;
+  pose_type?: string;
   created_at?: string;
   has_preview?: boolean;
   model?: string;
@@ -314,6 +316,7 @@ export function SavedEnrollmentSamples({
                   ? `Sharpness ${sample.quality}`
                   : "Quality unavailable"}
               </small>
+              {sample.status && <span className="badge">{sample.status}</span>}
               {sample.created_at && (
                 <small style={{ display: "block" }}>
                   {new Date(sample.created_at).toLocaleString()}

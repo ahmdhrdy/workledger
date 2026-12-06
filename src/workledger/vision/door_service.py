@@ -275,7 +275,12 @@ class DoorZoneService:
                 }
             }
             if row is not None:
-                for key in ("has_face_preview", "face_preview_kind", "face_preview_at"):
+                for key in (
+                    "has_face_preview",
+                    "face_preview_kind",
+                    "face_preview_at",
+                    "enrollment",
+                ):
                     if key in row.details:
                         details.setdefault(key, row.details[key])
             encrypted_jpeg = None

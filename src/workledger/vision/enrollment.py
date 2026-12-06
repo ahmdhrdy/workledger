@@ -18,7 +18,9 @@ def sample_metadata(image, face, source_name, data=None):
     return {
         "source_name": (source_name or "Camera capture")[:255],
         "quality": round(face["quality"], 1),
-        "detection_score": round(float(face.get("detection_score", 0)), 3),
+        "detection_score": round(float(face["detection_score"]), 3)
+        if face.get("detection_score") is not None
+        else None,
         "created_at": now().isoformat(),
         "thumbnail": base64.b64encode(encoded.tobytes()).decode(),
         "augmentations": face.get("augmentations", []),

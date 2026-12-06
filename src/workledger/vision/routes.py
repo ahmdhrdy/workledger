@@ -181,7 +181,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                     "site": site,
                     **{key: entry[key] for key in ("version", "samples", "embeddings")},
                 }
-                for (company, site), entry in runtime.gallery_index.entries.items()
+                for (company, site), entry in runtime.gallery_index.snapshots()
                 if company == user.company_id
             ],
             "gallery_errors": [
@@ -213,6 +213,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
             "visual_tracking_fps": settings.visual_tracking_fps,
             "preview_tracking_width": settings.preview_tracking_width,
             "preview_detector_ttl": settings.preview_detector_ttl,
+            "preview_visual_grace": settings.preview_visual_grace,
             "portal_fps_limit": settings.portal_inference_fps,
             "face_threshold": settings.face_threshold,
             "side_face_threshold": settings.side_face_threshold,
@@ -397,6 +398,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                     min_hits=settings.preview_min_hits,
                     tracking_width=settings.preview_tracking_width,
                     detector_ttl=settings.preview_detector_ttl,
+                    visual_grace=settings.preview_visual_grace,
                 )
                 runtime.preview_trackers[identifier] = preview
         # A running preview worker publishes an immutable frame/geometry pair.
@@ -514,6 +516,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
             {
                 "employee_id": e.id,
                 "name": e.name,
+                "code": e.code,
                 "legacy_samples": [
                     {
                         key: template.get(key)
@@ -537,6 +540,8 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                             "detection_score",
                             "created_at",
                             "has_preview",
+                            "status",
+                            "pose_type",
                             "model",
                             "augmentations",
                         )
@@ -575,7 +580,6 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        runtime.templates_cache.clear()
         duplicate = saved_id != identifier
         if not duplicate:
             audit(db, user, "face.enrolled_locally", employee.id, {"variant": variant})
@@ -634,14 +638,12 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
         employee = employee_for(db, user, identifier)
         if not runtime.store.remove_template(user.company_id, identifier, sample_id):
             raise HTTPException(404, "Enrollment sample not found")
-        runtime.templates_cache.clear()
         runtime.gallery.remove(employee.site_id, identifier)
-        with runtime.lock:
-            for tracker in runtime.trackers.values():
-                tracker.tracks.clear()
         audit(db, user, "face.sample_deleted", identifier, {"sample_id": sample_id})
         db.commit()
-        gallery = runtime.refresh_gallery(user.company_id, employee.site_id)
+        gallery = runtime.refresh_gallery(
+            user.company_id, employee.site_id, invalidate_employees={identifier}
+        )
         return {"ok": True, "gallery": gallery}
 
     @app.post("/api/v1/local/employees/{identifier}/enroll")
@@ -695,15 +697,12 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
         require_role(user, "admin", "hr")
         employee = employee_for(db, user, identifier)
         runtime.store.remove_templates(user.company_id, identifier)
-        runtime.templates_cache.clear()
         runtime.gallery.remove(employee.site_id, identifier)
-        with runtime.lock:
-            # No live box may keep a deleted biometric identity.
-            for tracker in runtime.trackers.values():
-                tracker.tracks.clear()
         audit(db, user, "face.enrollment_deleted", identifier)
         db.commit()
-        runtime.refresh_gallery(user.company_id, employee.site_id)
+        runtime.refresh_gallery(
+            user.company_id, employee.site_id, invalidate_employees={identifier}
+        )
         return {"ok": True}
 
     @app.get("/api/v1/local/presence")
@@ -759,7 +758,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
     ):
         require_role(user, "admin", "hr")
         source = db.scalar(
-            select(SourceEvent.id).where(
+            select(SourceEvent).where(
                 SourceEvent.id == identifier, SourceEvent.company_id == user.company_id
             )
         )
@@ -768,7 +767,13 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
         image = (
             db.scalar(
                 select(DoorFaceEvidence).where(
-                    DoorFaceEvidence.crossing_id == identifier,
+                    DoorFaceEvidence.crossing_id.in_(
+                        select(DoorCrossing.id).where(
+                            DoorCrossing.company_id == user.company_id,
+                            (DoorCrossing.id == identifier)
+                            | (DoorCrossing.source_event_id == identifier),
+                        )
+                    ),
                     DoorFaceEvidence.company_id == user.company_id,
                     DoorFaceEvidence.site_id == source.site_id,
                 )
@@ -801,6 +806,33 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                 SourceEvent.id == identifier, SourceEvent.company_id == user.company_id
             )
         )
+        if source is None:
+            crossing = db.scalar(
+                select(DoorCrossing).where(
+                    DoorCrossing.id == identifier, DoorCrossing.company_id == user.company_id
+                )
+            )
+            if crossing:
+                from workledger.domain import digest
+
+                source = SourceEvent(
+                    id=crossing.id,
+                    company_id=user.company_id,
+                    site_id=crossing.site_id,
+                    camera_id=crossing.camera_id,
+                    agent_id=None,
+                    employee_id=None,
+                    kind=crossing.kind,
+                    identity_status="unknown",
+                    occurred_at=crossing.occurred_at,
+                    boot_id="review-" + crossing.id,
+                    sequence=0,
+                    fingerprint=digest([crossing.id, "manual_identity_source"]),
+                    simulated=False,
+                )
+                db.add(source)
+                db.flush()
+                crossing.source_event_id = source.id
         if not source or source.identity_status == "confirmed":
             raise HTTPException(409, "Only unmatched detections can be reviewed here")
         original = {
@@ -943,7 +975,7 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
     @app.get("/api/v1/local/identity-reviews")
     def identity_reviews(
         site_id: str,
-        day: date,
+        day: date | None = None,
         runtime=Depends(local),
         user=Depends(current_user),
         db=Depends(db_dependency),
@@ -963,10 +995,18 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
         ).all()
         results = []
         for event in events:
-            if business_date(event.occurred_at, site.timezone, site.shift_start) != day:
+            if (
+                day is not None
+                and business_date(event.occurred_at, site.timezone, site.shift_start) != day
+            ):
                 continue
             review = db.get(EventReview, event.id)
-            crossing = db.get(DoorCrossing, event.id)
+            crossing = db.scalar(
+                select(DoorCrossing).where(
+                    DoorCrossing.company_id == user.company_id,
+                    (DoorCrossing.id == event.id) | (DoorCrossing.source_event_id == event.id),
+                )
+            )
             camera = db.get(Camera, event.camera_id)
             results.append(
                 {
@@ -985,7 +1025,53 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
                     "visitor_name": review.visitor_name if review else "",
                 }
             )
-        return results[:1000]
+        known_ids = {item["id"] for item in results}
+        pending = db.scalars(
+            select(DoorCrossing).where(
+                DoorCrossing.company_id == user.company_id,
+                DoorCrossing.site_id == site_id,
+                DoorCrossing.status != "confirmed",
+            )
+        ).all()
+        for crossing in pending:
+            if crossing.id in known_ids or crossing.source_event_id:
+                continue
+            if (
+                day is not None
+                and business_date(crossing.occurred_at, site.timezone, site.shift_start) != day
+            ):
+                continue
+            camera = db.get(Camera, crossing.camera_id)
+            results.append(
+                {
+                    "id": crossing.id,
+                    "camera_id": crossing.camera_id,
+                    "camera_name": camera.name if camera else "Camera",
+                    "kind": crossing.kind,
+                    "occurred_at": crossing.occurred_at,
+                    "employee_id": None,
+                    "outcome": "pending",
+                    "reason": crossing.details.get("reason", ""),
+                    "visitor_name": "",
+                }
+            )
+        for item in results:
+            crossing = db.scalar(
+                select(DoorCrossing).where(
+                    DoorCrossing.company_id == user.company_id,
+                    (DoorCrossing.id == item["id"]) | (DoorCrossing.source_event_id == item["id"]),
+                )
+            )
+            item["site_id"] = site_id
+            person = db.get(Employee, item["employee_id"]) if item["employee_id"] else None
+            item["employee_name"] = person.name if person else None
+            item["face_preview_url"] = (
+                f"/api/v1/local/cameras/{item['camera_id']}/door-crossings/{crossing.id}/face"
+                if crossing and crossing.details.get("has_face_preview")
+                else f"/api/v1/local/events/{item['id']}/evidence"
+            )
+            item["enrollment"] = crossing.details.get("enrollment", {}) if crossing else {}
+        return sorted(results, key=lambda item: str(item["occurred_at"]), reverse=True)
 
     @app.post("/api/v1/local/employees/register", status_code=201)
     def register_employee(
@@ -1048,7 +1134,6 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
         except Exception:
             runtime.store.remove_templates(user.company_id, employee.id)
             raise
-        runtime.templates_cache.clear()
         gallery = runtime.refresh_gallery(user.company_id, employee.site_id)
         return {
             "gallery": gallery,

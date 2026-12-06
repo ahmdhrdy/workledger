@@ -171,6 +171,47 @@ class LocalStore:
             )
             return identifier
 
+    def upsert_crossing_template(self, company, employee, crossing_id, variant, vector, metadata):
+        """One encrypted sample per crossing; retry/reclassification is idempotent."""
+        from uuid import uuid4
+
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT id,employee,payload FROM templates WHERE company=?", (company,)
+            ).fetchall()
+            found = None
+            active_count = 0
+            for identifier, owner, payload in rows:
+                value = self.open(payload)
+                # Earlier recognizers stored a bare vector list. Preserve those
+                # rows, but never interpret them as current AdaFace samples.
+                if not isinstance(value, dict) or value.get("model") != self.model_id:
+                    continue
+                if value.get("metadata", {}).get("source_crossing_id") == crossing_id:
+                    found = (identifier, owner, value)
+                elif owner == employee:
+                    active_count += 1
+            if active_count >= 20:
+                raise ValueError(
+                    "Maximum 20 enrollment samples per employee; remove old samples first"
+                )
+            identifier = found[0] if found else str(uuid4())
+            value = {
+                "model": self.model_id,
+                "vector": vector,
+                "augmentations": metadata.get("augmentations", []),
+                "metadata": {**metadata, "source_crossing_id": crossing_id},
+            }
+            if found and found[2].get("metadata", {}).get("sha256") == metadata.get("sha256"):
+                value["metadata"]["created_at"] = found[2].get("metadata", {}).get("created_at")
+            duplicate = bool(found and found[1] == employee and found[2] == value)
+            db.execute(
+                "INSERT OR REPLACE INTO templates VALUES (?,?,?,?,?)",
+                (identifier, company, employee, variant, self.seal(value)),
+            )
+            return identifier, found[1] if found else None, duplicate
+
     def templates(self, company, include_legacy=False):
         with self.db() as db:
             rows = db.execute(
@@ -191,6 +232,10 @@ class LocalStore:
                         "detection_score": value.get("metadata", {}).get("detection_score"),
                         "created_at": value.get("metadata", {}).get("created_at"),
                         "has_preview": bool(value.get("metadata", {}).get("thumbnail")),
+                        "source_crossing_id": value.get("metadata", {}).get("source_crossing_id"),
+                        "status": value.get("metadata", {}).get("status", "approved"),
+                        "pose_type": value.get("metadata", {}).get("pose_type", row[2]),
+                        "sha256": value.get("metadata", {}).get("sha256"),
                         "model": value["model"],
                         "augmentations": [
                             {"kind": variant["kind"], "vector": variant["vector"]}

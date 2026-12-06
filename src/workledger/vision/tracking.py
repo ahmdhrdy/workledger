@@ -73,6 +73,7 @@ class Tracker:
     def __init__(self, confirmations=3, identity_hold_seconds=2.0, settings=None):
         self.tracks = {}
         self.counter = 0
+        self.high_confidence = getattr(settings, "tracking_high_confidence", 0.70)
         self.confirmations = confirmations
         self.identity_hold_seconds = identity_hold_seconds
         self.max_age = getattr(settings, "track_lost_seconds", 5.0)
@@ -177,13 +178,34 @@ class Tracker:
                             cost[i, j] = 0.4 * cost[i, j] + 0.6 * (1 - similarity)
                         elif tracks[j].body_vector is not None:
                             cost[i, j] = 10
+        # ByteTrack-style staged assignment: lower-confidence observations
+        # recover remaining tracks; they cannot steal a high-confidence match.
+        high = [
+            i for i, p in enumerate(people) if p.get("detection_score", 1.0) >= self.high_confidence
+        ]
+        low = [i for i in range(len(people)) if i not in high]
+        pairs = []
+        reserved = set()
+        cohorts = {}
+        stage_columns = {}
+        for group in (high, low):
+            columns = [j for j in range(len(tracks)) if j not in reserved]
+            if not group or not columns:
+                continue
+            for row, col in assignment(cost[np.ix_(group, columns)]):
+                i, j = group[row], columns[col]
+                if cost[i, j] < 0.9:
+                    pairs.append((i, j))
+                    reserved.add(j)
+                    cohorts[i] = group
+                    stage_columns[i] = columns
         matched = set()
-        for i, j in assignment(cost):
+        for i, j in pairs:
             if j >= len(tracks) or cost[i, j] >= 0.9:
                 continue
             track, person = tracks[j], people[i]
-            alternatives = [cost[i, k] for k in range(len(tracks)) if k != j]
-            competitors = [cost[k, j] for k in range(len(people)) if k != i]
+            alternatives = [cost[i, k] for k in stage_columns[i] if k != j]
+            competitors = [cost[k, j] for k in cohorts[i] if k != i]
             ambiguous = bool(
                 (alternatives and min(alternatives) - cost[i, j] < 0.08)
                 or (competitors and min(competitors) - cost[i, j] < 0.08)

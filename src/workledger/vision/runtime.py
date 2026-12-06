@@ -218,6 +218,7 @@ class VisionRuntime:
                 min_hits=getattr(self.settings, "preview_min_hits", 1),
                 tracking_width=self.settings.preview_tracking_width,
                 detector_ttl=self.settings.preview_detector_ttl,
+                visual_grace=self.settings.preview_visual_grace,
             )
             self.refresh_times[identifier] = deque()
             self.recognition_counts[identifier] = Counter(
@@ -367,35 +368,87 @@ class VisionRuntime:
             self.templates_cache[(company, site)] = cached
         return cached[1]
 
-    def refresh_gallery(self, company, site):
+    def gallery_snapshot(self, company, site):
         with self.gallery_build_lock:
-            return self._refresh_gallery(company, site)
+            templates = self._templates(company, site)
+            return templates, self.gallery_index.snapshot(company, site)
 
-    def _refresh_gallery(self, company, site):
-        with self.lock:
+    def refresh_gallery(self, company, site, invalidate_employees=()):
+        with self.gallery_build_lock:
             self.templates_cache.pop((company, site), None)
-            self.gallery_index.invalidate(company, site)
-            for camera, config in self.configs.items():
-                if config["company_id"] == company and config["site_id"] == site:
-                    self.trackers[camera] = Tracker(
-                        confirmations=self.settings.confirmation_frames, settings=self.settings
-                    )
-                    self.flows[camera] = Flow()
-                    self.overlays.pop(camera, None)
-                    self.preview_trackers[camera] = PreviewTracker(
-                        min_hits=getattr(self.settings, "preview_min_hits", 1),
-                        tracking_width=self.settings.preview_tracking_width,
-                        detector_ttl=self.settings.preview_detector_ttl,
-                    )
-                    self.preview_frames.pop(camera, None)
-        try:
-            self.templates(company, site)
-            self.gallery_errors.pop((company, site), None)
-            entry = self.gallery_index.entries[(company, site)]
+            try:
+                self._templates(company, site)
+                entry = self.gallery_index.snapshot(company, site)
+                self.gallery_errors.pop((company, site), None)
+            except Exception as error:
+                # Fail closed after a persisted biometric mutation. Never serve
+                # an obsolete matcher that can still recognize deleted samples.
+                self.templates_cache.pop((company, site), None)
+                self.gallery_index.invalidate(company, site)
+                self.gallery_errors[(company, site)] = type(error).__name__
+                logger.error(
+                    "Gallery publication failed company=%s site=%s error_type=%s",
+                    company,
+                    site,
+                    type(error).__name__,
+                )
+                if invalidate_employees:
+                    self.invalidate_identities(company, site, set(invalidate_employees))
+                return {
+                    "status": "pending_rebuild",
+                    "error": "Gallery export failed; retry rebuild.",
+                }
+            if invalidate_employees:
+                self.invalidate_identities(company, site, set(invalidate_employees))
             return {key: entry[key] for key in ("version", "model_id", "samples", "embeddings")}
-        except (OSError, ValueError) as error:
-            self.gallery_errors[(company, site)] = type(error).__name__
-            return {"status": "pending_rebuild", "error": "Gallery export failed; retry rebuild."}
+
+    def invalidate_identities(self, company, site, employees):
+        # Explicit administrator correction/deletion is the sole exception to
+        # sticky locks. Additions do not reset any camera or live track.
+        from contextlib import nullcontext
+
+        with self.model.lock if self.model is not None else nullcontext():
+            with self.lock:
+                cameras = [
+                    (key, self.trackers.get(key), self.preview_trackers.get(key))
+                    for key, cfg in self.configs.items()
+                    if cfg["company_id"] == company and cfg["site_id"] == site
+                ]
+            for camera, tracker, preview in cameras:
+                if tracker is None:
+                    continue
+                ids = {
+                    key for key, t in tracker.tracks.items() if t.locked_employee_id in employees
+                }
+                tracker.tracks = {key: t for key, t in tracker.tracks.items() if key not in ids}
+                tracker.recovery.entries = {
+                    key: t
+                    for key, t in tracker.recovery.entries.items()
+                    if t.locked_employee_id not in employees
+                }
+                if preview is not None:
+                    with preview.lock:
+                        preview.entities = {
+                            key: e for key, e in preview.entities.items() if key not in ids
+                        }
+                        preview.face_memory = {
+                            key: e for key, e in preview.face_memory.items() if key not in ids
+                        }
+                        preview.result_key = None
+                with self.lock:
+                    overlay = self.overlays.get(camera)
+                    if overlay:
+                        self.overlays[camera] = {
+                            **overlay,
+                            "persons": [
+                                p for p in overlay.get("persons", []) if p["id"] not in ids
+                            ],
+                            "labels": [
+                                p for p in overlay.get("labels", []) if p.get("track_id") not in ids
+                            ],
+                            "revision": next_revision(),
+                        }
+                    self.preview_frames.pop(camera, None)
 
     def queue_event(self, identifier, config, track, captured, jpeg=None, force_unknown=False):
         # Freeze only data consumed by write_event, never the mutable live track.
@@ -544,6 +597,7 @@ class VisionRuntime:
                             min_hits=getattr(self.settings, "preview_min_hits", 1),
                             tracking_width=self.settings.preview_tracking_width,
                             detector_ttl=self.settings.preview_detector_ttl,
+                            visual_grace=self.settings.preview_visual_grace,
                         )
                     config["identity_day"] = day
                 self.last_daily_purge = current
@@ -602,7 +656,9 @@ class VisionRuntime:
                         cv2.IMREAD_COLOR,
                     )
                     frame_counts = Counter()
-                    templates = self.templates(config["company_id"], config["site_id"])
+                    templates, gallery_entry = self.gallery_snapshot(
+                        config["company_id"], config["site_id"]
+                    )
                     names = {
                         sample["employee_id"]: sample.get("name", "Unknown") for sample in templates
                     }
@@ -622,7 +678,11 @@ class VisionRuntime:
                         )
                         with self.lock:
                             if (
-                                self.trackers.get(identifier) is not active_tracker
+                                self.gallery_index.entries.get(
+                                    (config["company_id"], config["site_id"])
+                                )
+                                is not gallery_entry
+                                or self.trackers.get(identifier) is not active_tracker
                                 or self.workers.get(identifier) is not decoder
                             ):
                                 return
@@ -642,9 +702,7 @@ class VisionRuntime:
                             on_progress=publish_progress,
                             at=frame["at"],
                             role="entry" if door_active else config["role"],
-                            matcher=self.gallery_index.entries[
-                                (config["company_id"], config["site_id"])
-                            ]["matcher"],
+                            matcher=gallery_entry["matcher"],
                         )
                         if full_refresh
                         else []
@@ -688,6 +746,13 @@ class VisionRuntime:
                             tracker is None
                             or tracker is not active_tracker
                             or self.workers.get(identifier) is not decoder
+                        ):
+                            continue
+                        if (
+                            self.gallery_index.entries.get(
+                                (config["company_id"], config["site_id"])
+                            )
+                            is not gallery_entry
                         ):
                             continue
                         if full_refresh:

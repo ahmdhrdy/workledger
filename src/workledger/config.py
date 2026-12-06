@@ -60,7 +60,9 @@ class Settings(BaseSettings):
     max_active_cameras: int = 12
     visual_tracking_fps: int = Field(default=15, ge=2, le=20)
     preview_tracking_width: int = Field(default=960, ge=640, le=1280)
-    preview_detector_ttl: float = Field(default=0.8, ge=0.5, le=0.8)
+    preview_detector_ttl: float = Field(default=1.5, ge=0.5, le=2.0)
+    preview_visual_grace: float = Field(default=0.5, ge=0.3, le=0.6)
+    tracking_high_confidence: float = Field(default=0.70, ge=0.58, le=1)
     live_fps: int = 15
     decode_threads: int = Field(default=2, ge=1, le=4)
     unknown_face_retry_seconds: float = Field(default=0.0, ge=0, le=5)

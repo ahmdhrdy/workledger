@@ -12,6 +12,15 @@ import numpy as np
 from .pose_matcher import PoseAdaptiveMatcher
 
 
+def sync_directory(path):
+    if os.name == "posix":
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 class GalleryIndex:
     def __init__(self, directory, model_id, settings, factory=None):
         self.factory = factory
@@ -27,6 +36,8 @@ class GalleryIndex:
                 [
                     (
                         sample["id"],
+                        sample["employee_id"],
+                        sample.get("name"),
                         sample["vector"],
                         sample.get("augmentations", []),
                         sample.get("variant", "front"),
@@ -103,7 +114,7 @@ class GalleryIndex:
                     pass
             version = str(uuid4())
             generation = scope_dir / "generations" / version
-            generation.mkdir(parents=True, exist_ok=False)
+            generation.mkdir(parents=True, mode=0o700, exist_ok=False)
             np.save(generation / "emp_ids.npy", np.asarray(ids, dtype=str), allow_pickle=False)
             np.save(generation / "emp_embeddings.npy", matcher.matrix, allow_pickle=False)
             loaded_ids = np.load(generation / "emp_ids.npy", allow_pickle=False)
@@ -124,9 +135,27 @@ class GalleryIndex:
             (generation / "manifest.json").write_text(
                 json.dumps(manifest, indent=2), encoding="utf-8"
             )
+            for filename in ("emp_ids.npy", "emp_embeddings.npy", "manifest.json"):
+                file = generation / filename
+                os.chmod(file, 0o600)
+                with file.open("r+b") as handle:
+                    os.fsync(handle.fileno())
+            for directory in (
+                generation,
+                generation.parent,
+                scope_dir,
+                scope_dir.parent,
+                self.root,
+                self.root.parent,
+            ):
+                sync_directory(directory)
             temporary = scope_dir / f"CURRENT.{version}.tmp"
-            temporary.write_text(version, encoding="utf-8")
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(version)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temporary, scope_dir / "CURRENT")
+            sync_directory(scope_dir)
             entry = {**manifest, "matcher": matcher, "path": str(generation)}
             self.entries[scope] = entry
             return entry
@@ -134,3 +163,11 @@ class GalleryIndex:
     def invalidate(self, company, site):
         with self.lock:
             self.entries.pop((company, site), None)
+
+    def snapshot(self, company, site):
+        with self.lock:
+            return self.entries[(company, site)]
+
+    def snapshots(self):
+        with self.lock:
+            return tuple(self.entries.items())

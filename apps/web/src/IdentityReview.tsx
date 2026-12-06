@@ -1,8 +1,10 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { post } from "./api";
+import CaptureEnrollment, { type CaptureRow } from "./CaptureEnrollment";
 import type { Employee } from "./api";
-export type IdentityEvent = {
+export type IdentityEvent = CaptureRow & {
+  camera_id: string;
   id: string;
   camera_name: string;
   kind: string;
@@ -12,20 +14,6 @@ export type IdentityEvent = {
   reason: string;
   visitor_name: string;
 };
-function Evidence({ id }: { id: string }) {
-  const [error, setError] = useState(false);
-  return error ? (
-    <small>Evidence unavailable or expired.</small>
-  ) : (
-    <img
-      className="event-evidence"
-      src={`/api/v1/local/events/${id}/evidence`}
-      alt="Unmatched camera detection"
-      loading="lazy"
-      onError={() => setError(true)}
-    />
-  );
-}
 function Card({
   event,
   employees,
@@ -35,6 +23,7 @@ function Card({
   employees: Employee[];
   changed: () => Promise<void>;
 }) {
+  const [enrolling, setEnrolling] = useState(false);
   const [classification, setClassification] = useState("employee"),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
@@ -44,6 +33,14 @@ function Card({
     setBusy(true);
     setError("");
     try {
+      if (classification === "employee") {
+        await post(`/local/events/${event.id}/enrollment`, {
+          employee_id: data.get("employee_id"),
+          expected_version: event.enrollment?.version || null,
+          update_time_log: true,
+        });
+        window.dispatchEvent(new Event("workledger:gallery-updated"));
+      }
       await post(`/local/events/${event.id}/resolve`, {
         classification,
         employee_id:
@@ -62,7 +59,15 @@ function Card({
   return (
     <form className="identity-review review-card" onSubmit={submit}>
       <div>
-        <Evidence id={event.id} />
+        <img
+          className="event-evidence"
+          src={
+            event.face_preview_url ||
+            `/api/v1/local/events/${event.id}/evidence`
+          }
+          alt="Captured face"
+          loading="lazy"
+        />
         <strong>{event.camera_name}</strong>
         <small>
           {event.kind === "interior"
@@ -85,6 +90,27 @@ function Card({
             </option>
           </select>
         </label>
+        {classification === "employee" && (
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => setEnrolling(true)}
+          >
+            Enroll capture & assign existing / new employee
+          </button>
+        )}
+        {enrolling && (
+          <CaptureEnrollment
+            row={event}
+            cameraId={event.camera_id}
+            endpoint={`/local/events/${event.id}/enrollment`}
+            onClose={() => setEnrolling(false)}
+            onSaved={() => {
+              setEnrolling(false);
+              void changed();
+            }}
+          />
+        )}
         {classification === "employee" && (
           <label className="field">
             <span>Recognized employee</span>
@@ -171,9 +197,7 @@ export default function IdentityReview({
         />
       ))}
       {!pending.length && (
-        <p className="padded muted">
-          No unmatched detections awaiting review for this date.
-        </p>
+        <p className="padded muted">No unmatched detections awaiting review.</p>
       )}
       <div className="padded">
         <button className="text-button" onClick={() => setHistory(!history)}>

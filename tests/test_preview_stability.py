@@ -55,7 +55,7 @@ def test_runtime_resolution_and_fps_defaults_and_unlocked_same_pass_attempts():
         settings.inference_fps,
         settings.portal_inference_fps,
     ) == (15, 15, 6, 6)
-    assert settings.preview_detector_ttl == 0.8 and settings.preview_tracking_width == 960
+    assert settings.preview_detector_ttl == 1.5 and settings.preview_tracking_width == 960
     model, vector, calls = scheduler()
     tracker = Tracker(settings=model.settings)
     matcher = PoseAdaptiveMatcher(["other"], [-vector])

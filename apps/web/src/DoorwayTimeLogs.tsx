@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import CaptureEnrollment, { type CaptureRow } from "./CaptureEnrollment";
 
-type Crossing = {
+type Crossing = CaptureRow & {
   id: string;
   employee_name: string | null;
   employee_code: string | null;
@@ -73,7 +74,12 @@ export default function DoorwayTimeLogs({
     total: 0,
   });
   const [error, setError] = useState("");
+  const [selected, setSelected] = useState<Crossing | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [day, setDay] = useState("");
+  const [toDay, setToDay] = useState("");
+  const [search, setSearch] = useState("");
   const [updated, setUpdated] = useState<Date | null>(null);
   const [loading, setLoading] = useState(true);
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
@@ -93,7 +99,7 @@ export default function DoorwayTimeLogs({
       active = true;
       try {
         const page = await api<Page>(
-          `/local/cameras/${camera.id}/door-crossings?page=true&limit=50${before ? `&before=${encodeURIComponent(before)}` : ""}${day ? `&day=${day}` : ""}`,
+          `/local/cameras/${camera.id}/door-crossings?page=true&limit=50${before ? `&before=${encodeURIComponent(before)}` : ""}${day ? `&from_day=${day}` : ""}${toDay ? `&to_day=${toDay}` : ""}${search ? `&search=${encodeURIComponent(search)}` : ""}`,
         );
         if (!cancelled) {
           const next = page.items
@@ -130,7 +136,7 @@ export default function DoorwayTimeLogs({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [camera.id, before, day]);
+  }, [camera.id, before, day, toDay, search, refreshKey]);
   return (
     <section className="door-log-panel" aria-label="Doorway event history">
       <header>
@@ -145,7 +151,7 @@ export default function DoorwayTimeLogs({
         </span>
       </header>
       <label className="door-history-date">
-        Business date (blank shows all history)
+        From business date (blank shows all days)
         <input
           type="date"
           value={day}
@@ -154,11 +160,31 @@ export default function DoorwayTimeLogs({
             setCursors([null]);
           }}
         />
-        {day && (
+        To business date
+        <input
+          type="date"
+          value={toDay}
+          onChange={(e) => {
+            setToDay(e.target.value);
+            setCursors([null]);
+          }}
+        />
+        Employee name or code
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setCursors([null]);
+          }}
+        />
+        {(day || toDay || search) && (
           <button
             className="button secondary"
             onClick={() => {
               setDay("");
+              setToDay("");
+              setSearch("");
               setCursors([null]);
             }}
           >
@@ -176,6 +202,24 @@ export default function DoorwayTimeLogs({
           Could not refresh logs: {error}. Retrying automatically.
         </p>
       )}
+      {saved && (
+        <p className="fineprint" role="status">
+          Enrollment saved. The recognition gallery is live; selected time-log
+          corrections refresh Attendance automatically.
+        </p>
+      )}
+      {selected && (
+        <CaptureEnrollment
+          row={selected}
+          cameraId={camera.id}
+          onClose={() => setSelected(null)}
+          onSaved={() => {
+            setSelected(null);
+            setSaved(true);
+            setRefreshKey((n) => n + 1);
+          }}
+        />
+      )}
       <div className="door-table-scroll">
         <table className="door-history-table">
           <thead>
@@ -186,6 +230,7 @@ export default function DoorwayTimeLogs({
               <th>Time & date</th>
               <th>Camera / doorway</th>
               <th>Match / status</th>
+              <th>Enrollment</th>
             </tr>
           </thead>
           <tbody>
@@ -261,12 +306,38 @@ export default function DoorwayTimeLogs({
                       {row.reason.replaceAll("_", " ")}
                     </details>
                   </td>
+                  <td>
+                    {row.face_preview_url ? (
+                      <>
+                        <button
+                          className="button secondary"
+                          onClick={() => {
+                            setSelected(row);
+                            setSaved(false);
+                          }}
+                        >
+                          Enroll / Reclassify
+                        </button>
+                        {row.enrollment?.sample_id &&
+                          row.enrollment?.state !== "pending" && (
+                            <small className="capture-enrolled-badge">
+                              Enrolled
+                            </small>
+                          )}
+                        {row.enrollment?.state === "pending" && (
+                          <small>Update pending · retry to finish</small>
+                        )}
+                      </>
+                    ) : (
+                      <small>No captured face</small>
+                    )}
+                  </td>
                 </tr>
               );
             })}
             {!data.items.length && (
               <tr>
-                <td colSpan={6}>
+                <td colSpan={7}>
                   {loading
                     ? "Loading events…"
                     : error

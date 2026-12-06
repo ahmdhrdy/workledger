@@ -14,9 +14,12 @@ from .tracking import iou
 
 
 class PreviewTracker:
-    def __init__(self, max_age=5.0, min_hits=1, tracking_width=640, detector_ttl=0.8):
+    def __init__(
+        self, max_age=5.0, min_hits=1, tracking_width=640, detector_ttl=0.8, visual_grace=0.3
+    ):
         self.tracking_width = tracking_width
         self.detector_ttl = detector_ttl
+        self.visual_grace = visual_grace
         self.lock = threading.RLock()
         self.history = deque(maxlen=180)
         self.snapshots = deque(maxlen=180)
@@ -399,7 +402,7 @@ class PreviewTracker:
                     entity["head_velocity"] *= 0.75
                     entity["face"] = self._project_box(entity["face"], predicted, width, height)
                     entity["geometry_state"] = "PREDICTED_HEAD"
-                elif 0 <= at - entity["face_tracked_at"] <= 0.3:
+                elif 0 <= at - entity["face_tracked_at"] <= self.visual_grace:
                     velocity = entity.get("prediction_velocity", np.zeros(2)) * 0.8
                     entity["prediction_velocity"] = velocity
                     delta = np.clip(
@@ -645,7 +648,7 @@ class PreviewTracker:
                 for identifier, entity in self.entities.items():
                     face_fresh = (
                         entity["face"] is not None
-                        and 0 <= timestamp - entity["face_tracked_at"] <= 0.3
+                        and 0 <= timestamp - entity["face_tracked_at"] <= self.visual_grace
                         and 0
                         <= timestamp - entity.get("detector_confirmed_at", entity["detected_at"])
                         <= self.detector_ttl
@@ -762,7 +765,7 @@ class PreviewTracker:
             face = entity.get("face")
             if (
                 face is not None
-                and 0 <= at - entity["face_tracked_at"] <= 0.3
+                and 0 <= at - entity["face_tracked_at"] <= self.visual_grace
                 and 0
                 <= at - entity.get("detector_confirmed_at", entity["detected_at"])
                 <= self.detector_ttl

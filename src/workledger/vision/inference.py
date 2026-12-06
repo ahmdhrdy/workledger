@@ -161,6 +161,34 @@ class Inference:
         face["augmentations"] = variants
         return face
 
+    def capture_enrollment(self, image, aligned=False):
+        """Stored aligned snapshots already have the native five-point transform."""
+        if not aligned or image.shape != (112, 112, 3):
+            return self.enrollment(image)
+        with self.lock:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            quality = float(cv2.Laplacian(cv2.resize(gray, (64, 64)), cv2.CV_64F).var())
+            if quality < self.settings.face_blur_min:
+                raise ValueError(
+                    f"Capture is too blurry for enrollment ({quality:.1f}); upload a clearer photo"
+                )
+            flipped = cv2.flip(image, 1)
+            okay, jpeg = cv2.imencode(".jpg", flipped)
+            if not okay:
+                raise ValueError("Unable to encode flipped face preview")
+            return {
+                "vector": self.engine.get_embedding(image),
+                "quality": quality,
+                "detection_score": None,
+                "augmentations": [
+                    {
+                        "kind": "horizontal_flip",
+                        "vector": self.engine.get_embedding(flipped).tolist(),
+                        "thumbnail": base64.b64encode(jpeg.tobytes()).decode(),
+                    }
+                ],
+            }
+
     def _people(self, frame):
         people = []
         if self.person_detector is None:

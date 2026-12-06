@@ -1383,33 +1383,32 @@ export default function LocalVision({
   const query = `site_id=${encodeURIComponent(siteId)}`;
 
   async function load() {
-    const [cameraData, statusData, enrollmentData, presenceData, eventData] =
-      await Promise.all([
-        api<LocalCamera[]>(`/local/cameras?${query}`),
-
-        api<ModelStatus>("/local/status"),
-
-        canEnroll
-          ? api<Enrollment[]>(`/local/enrollments?${query}`)
-          : Promise.resolve([]),
-
-        api<Presence>(`/local/presence?${query}&day=${day}`),
-
-        canEnroll
-          ? api<IdentityEvent[]>(`/local/identity-reviews?${query}&day=${day}`)
-          : Promise.resolve([]),
-      ]);
-
-    setCameras(cameraData);
-
-    setStatus(statusData);
-
-    setEnrollments(enrollmentData);
-
-    setPresence(presenceData);
-
-    setEvents(eventData);
+    // A failed review/presence request must not hide a successfully refreshed gallery.
+    const results = await Promise.allSettled([
+      api<LocalCamera[]>(`/local/cameras?${query}`).then(setCameras),
+      api<ModelStatus>("/local/status").then(setStatus),
+      canEnroll
+        ? api<Enrollment[]>(`/local/enrollments?${query}`).then(setEnrollments)
+        : Promise.resolve(),
+      api<Presence>(`/local/presence?${query}&day=${day}`).then(setPresence),
+      canEnroll
+        ? api<IdentityEvent[]>(`/local/identity-reviews?${query}`).then(
+            setEvents,
+          )
+        : Promise.resolve(),
+    ]);
+    const failed = results.find((r) => r.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
   }
+
+  useEffect(() => {
+    const refresh = () => {
+      void load().catch((e) => setError(e.message));
+    };
+    window.addEventListener("workledger:gallery-updated", refresh);
+    return () =>
+      window.removeEventListener("workledger:gallery-updated", refresh);
+  }, [siteId, day]);
 
   useEffect(() => {
     let cancelled = false;

@@ -38,6 +38,10 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
             "updated_at": row.updated_at.isoformat(),
         }
 
+    from .crossing_enrollment import register_capture_enrollment
+
+    register_capture_enrollment(app, local, current_user, db_dependency, camera_for, audit)
+
     @app.get("/api/v1/local/cameras/{identifier}/door-zone")
     def get_zone(
         identifier: str,
@@ -156,6 +160,9 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
         before: str | None = None,
         page: bool = False,
         day: date | None = None,
+        from_day: date | None = None,
+        to_day: date | None = None,
+        search: str = "",
         runtime=Depends(local),
         user=Depends(current_user),
         db=Depends(db_dependency),
@@ -165,14 +172,59 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
         site = site_for(db, user, camera.site_id)
         scope = [DoorCrossing.camera_id == identifier, DoorCrossing.company_id == user.company_id]
         if day is not None:
-            begin = datetime.combine(
-                day, day_time.fromisoformat(site.shift_start), ZoneInfo(site.timezone)
+            from_day = to_day = day
+        if from_day and to_day and from_day > to_day:
+            raise HTTPException(400, "Start date must be before end date")
+
+        def boundary(value):
+            return datetime.combine(
+                value, day_time.fromisoformat(site.shift_start), ZoneInfo(site.timezone)
             ) - timedelta(hours=4)
-            scope.extend(
-                [
-                    DoorCrossing.occurred_at >= begin,
-                    DoorCrossing.occurred_at < begin + timedelta(days=1),
-                ]
+
+        if from_day:
+            scope.append(DoorCrossing.occurred_at >= boundary(from_day))
+        if to_day:
+            scope.append(DoorCrossing.occurred_at < boundary(to_day + timedelta(days=1)))
+        if search.strip():
+            # Match the effective identity, not the original owner after HR reclassification.
+            term = (
+                "%"
+                + search.strip()
+                .lower()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+                + "%"
+            )
+            reviewed_id = (
+                select(EventReview.employee_id)
+                .where(
+                    EventReview.event_id == DoorCrossing.source_event_id,
+                    EventReview.company_id == user.company_id,
+                )
+                .scalar_subquery()
+            )
+            has_review = (
+                select(EventReview.event_id)
+                .where(
+                    EventReview.event_id == DoorCrossing.source_event_id,
+                    EventReview.company_id == user.company_id,
+                )
+                .exists()
+            )
+            people = select(Employee.id).where(
+                Employee.company_id == user.company_id,
+                Employee.site_id == camera.site_id,
+                or_(
+                    func.lower(Employee.name).like(term, escape="\\"),
+                    func.lower(Employee.code).like(term, escape="\\"),
+                ),
+            )
+            scope.append(
+                or_(
+                    and_(has_review, reviewed_id.in_(people)),
+                    and_(~has_review, DoorCrossing.employee_id.in_(people)),
+                )
             )
         query = (
             select(DoorCrossing, Employee.name, Employee.code)
@@ -219,6 +271,11 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
             ).all()
         }
         result = []
+        captured_samples = {
+            sample.get("source_crossing_id"): sample
+            for sample in runtime.store.templates(user.company_id)
+            if sample.get("source_crossing_id")
+        }
         for row, name, code in rows:
             review = reviews.get(row.source_event_id)
             result.append(
@@ -246,6 +303,21 @@ def register_door_routes(app, local, current_user, db_dependency, camera_for, si
                     "face_preview_url": f"/api/v1/local/cameras/{identifier}/door-crossings/{row.id}/face"
                     if row.details.get("has_face_preview")
                     else None,
+                    "enrollment": {
+                        "version": row.details.get("enrollment", {}).get(
+                            "version", row.details.get("enrollment", {}).get("requested_at")
+                        ),
+                        "state": row.details.get("enrollment", {}).get("state", "completed"),
+                        "sample_id": captured_samples[row.id]["id"],
+                        "employee_id": captured_samples[row.id]["employee_id"],
+                    }
+                    if row.id in captured_samples
+                    else {
+                        "state": row.details.get("enrollment", {}).get("state"),
+                        "version": row.details.get("enrollment", {}).get(
+                            "version", row.details.get("enrollment", {}).get("requested_at")
+                        ),
+                    },
                     "face_preview_kind": row.details.get("face_preview_kind"),
                     "face_preview_at": row.details.get("face_preview_at"),
                     "camera_name": camera.name,

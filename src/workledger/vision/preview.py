@@ -3,6 +3,7 @@
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from uuid import uuid4
 
 import cv2
@@ -21,6 +22,7 @@ class PreviewTracker:
         self.detector_ttl = detector_ttl
         self.visual_grace = visual_grace
         self.lock = threading.RLock()
+        self.performance = {}
         self.history = deque(maxlen=180)
         self.snapshots = deque(maxlen=180)
         self.analysis_at = -1.0
@@ -37,16 +39,29 @@ class PreviewTracker:
         self.replaying = False
         self.door_model_ids = {}
 
+    @contextmanager
+    def measured_lock(self):
+        began = time.perf_counter()
+        with self.lock:
+            acquired = time.perf_counter()
+            self.performance = {"lock_wait_ms": (acquired - began) * 1000}
+            try:
+                yield
+            finally:
+                self.performance["lock_hold_ms"] = (time.perf_counter() - acquired) * 1000
+
     def _gray(self, jpeg):
+        began = time.perf_counter()
         image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
+        self.performance["jpeg_decode_ms"] = (time.perf_counter() - began) * 1000
         if image is None:
             raise ValueError("Invalid preview frame")
         height, width = image.shape
         target_width = min(self.tracking_width, width)
-        return cv2.resize(image, (target_width, max(1, round(height * target_width / width)))), (
-            width,
-            height,
-        )
+        began = time.perf_counter()
+        resized = cv2.resize(image, (target_width, max(1, round(height * target_width / width))))
+        self.performance["resize_ms"] = (time.perf_counter() - began) * 1000
+        return resized, (width, height)
 
     @staticmethod
     def _points(gray, box, face=False):
@@ -538,7 +553,7 @@ class PreviewTracker:
 
     def render(self, frame, analysis):
         began = time.perf_counter()
-        with self.lock:
+        with self.measured_lock():
             timestamp = frame["at"]
             key = (timestamp, id(analysis), analysis.get("revision", 0) if analysis else None)
             if key == self.result_key:
@@ -575,12 +590,17 @@ class PreviewTracker:
                 previous = self.entities
                 self._seed(analysis)
                 self.replaying = True
+                catchup_began = time.perf_counter()
+                catchup_frames = 0
                 try:
                     for at, gray, _ in self.history:
                         if at > self.at:
                             self._advance(gray, at)
+                            catchup_frames += 1
                 finally:
                     self.replaying = False
+                    self.performance["catchup_ms"] = (time.perf_counter() - catchup_began) * 1000
+                    self.performance["catchup_frames"] = catchup_frames
                 # A delayed neural result is confirmation only if replay has
                 # current visual support. Track source age separately.
                 for person in analysis["persons"]:

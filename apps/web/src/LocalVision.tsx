@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { geometryRemaining, headerNumber, PreviewRate } from "./previewFreshness";
+import { ReadScheduler } from "./readScheduler";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { FormEvent, ReactNode } from "react";
 
@@ -29,6 +31,7 @@ import CameraZones from "./CameraZones";
 import DoorZoneEditor from "./DoorZoneEditor";
 
 import DoorwayMonitor from "./DoorwayMonitor";
+import RecognitionDiagnostics from "./RecognitionDiagnostics";
 
 import { EnrollmentPhotos, SavedEnrollmentSamples } from "./EnrollmentPhotos";
 
@@ -246,6 +249,9 @@ function Preview({
   const [analysisAge, setAnalysisAge] = useState<number | null>(null);
 
   const [videoAge, setVideoAge] = useState<number | null>(null);
+  const [geometryAge, setGeometryAge] = useState<number | null>(null);
+  const [previewFPS, setPreviewFPS] = useState<number | null>(null);
+  const [overlayState, setOverlayState] = useState("waiting");
 
   const [serverClock, setServerClock] = useState<string | null>(null);
 
@@ -316,15 +322,45 @@ function Preview({
       current = "",
       timer: ReturnType<typeof setTimeout>;
 
-    const controller = new AbortController();
+    let controller: AbortController | null = null;
 
     let pending = "";
     let lastGoodFrame = performance.now();
 
     let revision = "";
+    let overlayExpiry: ReturnType<typeof setTimeout> | undefined;
+    const displayedRate = new PreviewRate();
+    const browserMetrics = {
+      requests: 0, unchanged: 0, unavailable: 0, fetchTimeouts: 0,
+      decodeFailures: 0, decodeTimeouts: 0, retries: 0, displayed: 0,
+    };
+    let nextSummary = 0;
+    let firstDisplayed = false;
+    const mountedAt = performance.now();
 
     async function poll() {
       const began = performance.now();
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      let decodeDeadline: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      let decodeTimedOut = false;
+      let phase = "fetch";
+      let headersMs: number | null = null;
+      let bodyMs: number | null = null;
+      let decodeMs: number | null = null;
+      function report() {
+        const now = performance.now();
+        if (now < nextSummary) return;
+        nextSummary = now + 5000;
+        setPreviewFPS(displayedRate.fps(now));
+        console.debug("[workledger.preview]", {
+          event: "preview_summary", cameraId: camera.id, phase,
+          headersMs, bodyMs, decodeMs, updateMs: now-began,
+          lastDisplayedAgeMs: firstDisplayed ? now-lastGoodFrame : null,
+          decodedUpdateFPS: displayedRate.fps(now),
+          ...browserMetrics,
+        });
+      }
 
       let interval = intervalMs;
 
@@ -335,6 +371,9 @@ function Preview({
       }
 
       try {
+        controller = new AbortController();
+        deadline = setTimeout(() => { timedOut = true; controller?.abort("preview-timeout"); }, 5000);
+        browserMetrics.requests += 1;
         const response = await fetch(
           `/api/v1/local/cameras/${camera.id}/frame${revision ? `?after=${encodeURIComponent(revision)}` : ""}`,
 
@@ -347,18 +386,29 @@ function Preview({
           },
         );
 
+        const headersReceivedAt = performance.now();
+        headersMs = headersReceivedAt-began;
+        if (response.status === 503) browserMetrics.unavailable += 1;
         if (!response.ok)
           throw new Error(
             "Waiting for a recent frame. Check the camera connection status.",
           );
 
         if (response.status === 204) {
+          browserMetrics.unchanged += 1;
+          report();
+          clearTimeout(deadline);
+          if (performance.now() - lastGoodFrame > 2000) setError("No new frame yet. Retrying…");
           if (!cancelled) timer = setTimeout(poll, interval);
 
           return;
         }
 
+        phase = "body";
+        const bodyBegan = performance.now();
         const blob = await response.blob();
+        bodyMs = performance.now()-bodyBegan;
+        clearTimeout(deadline);
 
         if (cancelled) return;
 
@@ -370,7 +420,20 @@ function Preview({
 
         decoded.src = next;
 
-        await decoded.decode();
+        phase = "decode";
+        const decodeBegan = performance.now();
+        await Promise.race([
+          decoded.decode(),
+          new Promise<never>((_, reject) => {
+            decodeDeadline = setTimeout(() => {
+              decodeTimedOut = true;
+              reject(new Error("Preview image decoding timed out. Retrying…"));
+            }, 2000);
+          }),
+        ]);
+        clearTimeout(decodeDeadline);
+        decodeMs = performance.now()-decodeBegan;
+        phase = "metadata";
 
         if (cancelled) {
           URL.revokeObjectURL(next);
@@ -388,8 +451,20 @@ function Preview({
 
         pending = "";
 
-        lastGoodFrame = performance.now();
         setSource(next);
+        // Overlay-only responses may repeat a JPEG; do not count them as video FPS.
+        if (displayedRate.mark(response.headers.get("X-Frame-Revision") ||
+            response.headers.get("X-Captured-At") || "", performance.now())) {
+          browserMetrics.displayed += 1;
+          lastGoodFrame = performance.now();
+        }
+        if (!firstDisplayed) {
+          firstDisplayed = true;
+          console.debug("[workledger.preview]", {
+            event: "first_frame_decoded", cameraId: camera.id,
+            mountToDecodedMs: performance.now()-mountedAt,
+          });
+        }
 
         if (previous)
           requestAnimationFrame(() => URL.revokeObjectURL(previous));
@@ -403,46 +478,47 @@ function Preview({
             }),
           );
 
-        const frameAge = Number(response.headers.get("X-Frame-Age-Ms"));
-
-        setVideoAge(
-          Number.isFinite(frameAge) && frameAge >= 0 ? frameAge : null,
-        );
-
-        const age = Number(response.headers.get("X-Analysis-Age-Ms"));
-
-        setAnalysisAge(Number.isFinite(age) && age >= 0 ? age : null);
-
-        const count = Number(response.headers.get("X-People-Count"));
-
-        setPeopleCount(Number.isFinite(count) && count >= 0 ? count : null);
-
+        setVideoAge(headerNumber(response.headers, "X-Frame-Age-Ms"));
+        setAnalysisAge(headerNumber(response.headers, "X-Analysis-Age-Ms"));
+        setGeometryAge(headerNumber(response.headers, "X-Geometry-Age-Ms"));
+        // Subtract body/decode time, not pre-response queueing: the server sampled
+        // geometry freshness when it built the response, after that queueing.
+        const remaining = geometryRemaining(response.headers, performance.now()-headersReceivedAt);
+        const geometryFresh = remaining > 0;
+        setOverlayState(geometryFresh ? "current" : "waiting for fresh geometry");
+        setPeopleCount(geometryFresh ? headerNumber(response.headers, "X-People-Count") : null);
+        clearTimeout(overlayExpiry);
         const geometryHeader = response.headers.get("X-Workledger-Geometry");
 
-        setGeometry(
-          geometryHeader
-            ? JSON.parse(
-                new TextDecoder().decode(
-                  Uint8Array.from(atob(geometryHeader), (c) => c.charCodeAt(0)),
-                ),
-              )
-            : {},
-        );
-
+        const parsedGeometry = geometryHeader
+          ? JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(geometryHeader), c => c.charCodeAt(0))))
+          : {};
+        setGeometry(geometryFresh ? parsedGeometry : { ...parsedGeometry, anchors: [] });
         const metadata = response.headers.get("X-Workledger-Labels");
-
-        setLabels(
-          metadata
-            ? JSON.parse(
-                new TextDecoder().decode(
-                  Uint8Array.from(atob(metadata), (c) => c.charCodeAt(0)),
-                ),
-              )
-            : [],
-        );
-
+        setLabels(geometryFresh && metadata
+          ? JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(metadata), c => c.charCodeAt(0))))
+          : []);
+        if (geometryFresh) {
+          // If geometry stops or requests hang, expire DISPLAY POSITIONS only.
+          // Backend identity locks and attendance proof are completely untouched.
+          overlayExpiry = setTimeout(() => {
+            if (cancelled) return;
+            setLabels([]);
+            setPeopleCount(null);
+            setGeometry(value => ({ ...value, anchors: [] }));
+            setOverlayState("waiting for fresh geometry");
+          }, remaining);
+        }
         setError("");
       } catch (err) {
+        if (!cancelled) {
+          browserMetrics.retries += 1;
+          if (timedOut) browserMetrics.fetchTimeouts += 1;
+          if (phase === "decode") {
+            if (decodeTimedOut) browserMetrics.decodeTimeouts += 1;
+            else browserMetrics.decodeFailures += 1;
+          }
+        }
         if (pending) {
           URL.revokeObjectURL(pending);
 
@@ -452,10 +528,9 @@ function Preview({
         interval = 1000;
 
         if (!cancelled) {
-          setError((err as Error).message);
+          setError(timedOut ? "Preview request timed out. Retrying…" : (err as Error).message);
 
           if (performance.now() - lastGoodFrame > 1500) {
-            setSource("");
             setLabels([]);
             setPeopleCount(null);
             setAnalysisAge(null);
@@ -464,6 +539,9 @@ function Preview({
         }
       }
 
+      if (!cancelled) report();
+      clearTimeout(deadline);
+      clearTimeout(decodeDeadline);
       if (!cancelled)
         timer = setTimeout(
           poll,
@@ -477,9 +555,10 @@ function Preview({
     return () => {
       cancelled = true;
 
-      controller.abort();
+      controller?.abort("preview-unmount");
 
       clearTimeout(timer);
+      clearTimeout(overlayExpiry);
 
       if (pending) URL.revokeObjectURL(pending);
 
@@ -818,11 +897,15 @@ function Preview({
       )}
 
       <span className="local-view-label">
-        <ShieldCheck size={12} /> Local viewing only · {camera.name}
-        {serverClock && ` | System Time ${serverClock}`}
-        {` | People detected: ${peopleCount ?? "—"}`}
+        {source && error && <span role="status">Frame may be stale · {error} · </span>}
+        <ShieldCheck size={12} /> {camera.name}
+        
+        
         {videoAge !== null && ` | Video age ${videoAge} ms`}
         {analysisAge !== null && ` | Analysis ${analysisAge} ms behind video`}
+        {geometryAge !== null && ` | Geometry age ${geometryAge} ms`}
+        {previewFPS !== null && ` | Preview ${previewFPS.toFixed(1)} decoded FPS`}
+        {source && ` | Overlay: ${overlayState}`}
       </span>
     </div>
   );
@@ -830,12 +913,14 @@ function Preview({
 
 function Dialog({
   title,
+  wide = false,
 
   close,
 
   children,
 }: {
   title: string;
+  wide?: boolean;
 
   close: () => void;
 
@@ -852,7 +937,7 @@ function Dialog({
   }, []);
 
   return (
-    <dialog ref={ref} className="vision-dialog" onCancel={close}>
+    <dialog ref={ref} className={`vision-dialog${wide ? " vision-dialog-diagnostics" : ""}`} onCancel={close}>
       <div className="modal-heading">
         <h2>{title}</h2>
 
@@ -1382,57 +1467,78 @@ export default function LocalVision({
 
   const query = `site_id=${encodeURIComponent(siteId)}`;
 
-  async function load() {
-    // A failed review/presence request must not hide a successfully refreshed gallery.
-    const results = await Promise.allSettled([
-      api<LocalCamera[]>(`/local/cameras?${query}`).then(setCameras),
-      api<ModelStatus>("/local/status").then(setStatus),
-      canEnroll
-        ? api<Enrollment[]>(`/local/enrollments?${query}`).then(setEnrollments)
-        : Promise.resolve(),
-      api<Presence>(`/local/presence?${query}&day=${day}`).then(setPresence),
-      canEnroll
-        ? api<IdentityEvent[]>(`/local/identity-reviews?${query}`).then(
-            setEvents,
-          )
-        : Promise.resolve(),
-    ]);
-    const failed = results.find((r) => r.status === "rejected");
-    if (failed?.status === "rejected") throw failed.reason;
+  const reads = useMemo(() => new ReadScheduler((path, signal) => api(path, { signal })),
+    [siteId, day, tab, canEnroll]);
+  const currentReads = useRef(reads);
+  currentReads.current = reads;
+  useEffect(() => reads.retain(), [reads]);
+  const pendingLoad = useRef<{ scope: ReadScheduler; promise: Promise<void>; followup?: Promise<void> } | null>(null);
+  const galleryLoaded = useRef({ site: "", at: 0 });
+  useEffect(() => {
+    setCameras([]); setStatus(null); setEnrollments([]); setPresence(null); setEvents([]);
+  }, [siteId]);
+
+  async function load(force = true): Promise<void> {
+    if (reads.closed) return;
+    const pending = pendingLoad.current;
+    if (pending?.scope === reads) {
+      if (!force) return pending.promise;
+      pending.followup ??= pending.promise.then(async () => {
+        if (currentReads.current === reads && !reads.closed) await load(true);
+      });
+      return pending.followup;
+    }
+    const valid = () => currentReads.current === reads && !reads.closed;
+    const task = async () => {
+      async function resource<T>(path: string, commit: (value: T) => void) {
+        try {
+          const value = await reads.get<T>(path);
+          if (valid()) commit(value);
+        } catch (err) {
+          if (valid()) setError((err as Error).message);
+        }
+      }
+      const tasks = [
+        resource<LocalCamera[]>(`/local/cameras?${query}`, setCameras),
+        resource<ModelStatus>("/local/status", setStatus),
+      ];
+      if (canEnroll && (force || galleryLoaded.current.site !== siteId ||
+          performance.now() - galleryLoaded.current.at > 30000)) {
+        tasks.push(resource<Enrollment[]>(`/local/enrollments?${query}`, value => {
+          setEnrollments(value);
+          galleryLoaded.current = { site: siteId, at: performance.now() };
+        }));
+      }
+      if (tab === "Presence") tasks.push(resource<Presence>(`/local/presence?${query}&day=${day}`, setPresence));
+      if (tab === "Identity review" && canEnroll)
+        tasks.push(resource<IdentityEvent[]>(`/local/identity-reviews?${query}`, setEvents));
+      await Promise.all(tasks);
+    };
+    const promise = task();
+    pendingLoad.current = { scope: reads, promise };
+    try { await promise; }
+    finally { if (pendingLoad.current?.promise === promise) pendingLoad.current = null; }
   }
 
   useEffect(() => {
-    const refresh = () => {
-      void load().catch((e) => setError(e.message));
-    };
+    const refresh = () => { void load(true); };
     window.addEventListener("workledger:gallery-updated", refresh);
-    return () =>
-      window.removeEventListener("workledger:gallery-updated", refresh);
-  }, [siteId, day]);
+    return () => window.removeEventListener("workledger:gallery-updated", refresh);
+  }, [reads]);
 
   useEffect(() => {
     let cancelled = false;
-
     let timer: ReturnType<typeof setTimeout>;
-
     async function tick() {
-      try {
-        if (!cancelled) await load();
-      } catch (err) {
-        if (!cancelled) setError((err as Error).message);
-      }
-
+      if (cancelled) return;
+      if (!document.hidden) await load(false);
       if (!cancelled) timer = setTimeout(tick, 3000);
     }
-
-    void tick();
-
-    return () => {
-      cancelled = true;
-
-      clearTimeout(timer);
-    };
-  }, [siteId, day, canEnroll]);
+    void load(false).then(() => {
+      if (!cancelled) timer = setTimeout(tick, 3000);
+    });
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [reads]);
 
   async function action(run: () => Promise<unknown>, success: string) {
     setBusy(true);
@@ -2437,7 +2543,8 @@ export default function LocalVision({
       )}
 
       {previewCamera && (
-        <Dialog title={previewCamera.name} close={() => setSelected(null)}>
+        <Dialog title={previewCamera.name} close={() => setSelected(null)} wide={canEnroll}>
+          <div className={canEnroll ? "live-diagnostics-layout" : ""}>
           <div className="modal-form">
             <Preview camera={previewCamera} />
 
@@ -2482,6 +2589,9 @@ export default function LocalVision({
                 Edit connection / purpose
               </button>
             )}
+          </div>
+          {canEnroll && <RecognitionDiagnostics key={previewCamera.id} cameraId={previewCamera.id}
+            cameraName={previewCamera.name} timezone={previewCamera.site_timezone ?? "Asia/Dhaka"} />}
           </div>
         </Dialog>
       )}

@@ -3,7 +3,7 @@ import io
 import secrets
 import threading
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from types import SimpleNamespace
@@ -57,6 +57,7 @@ from .security import (
     verify_password,
 )
 from .seed import seed_demo
+from .vision.stream_logging import StreamLogging
 
 
 def create_app(settings: Settings | None = None):
@@ -93,7 +94,9 @@ def create_app(settings: Settings | None = None):
         if settings.local_ai and settings.mode != "production":
             from .vision.runtime import VisionRuntime
 
+            app.state.stream_logging = StreamLogging(settings)
             app.state.vision = VisionRuntime(settings, factory)
+            app.state.vision.stream_log_queue = app.state.stream_logging.output
             if settings.mode != "test":
                 from .samples import archive_generated_lists
 
@@ -103,6 +106,7 @@ def create_app(settings: Settings | None = None):
         yield
         if app.state.vision and settings.mode != "test":
             app.state.vision.shutdown()
+            app.state.stream_logging.close()
         engine.dispose()
 
     app = FastAPI(title="WorkLedger", version="0.3.0", lifespan=lifespan)
@@ -173,7 +177,13 @@ def create_app(settings: Settings | None = None):
             )
         )
 
-    def employee_json(employee, user):
+    def enrollment_counts(company_id):
+        runtime = app.state.vision
+        return Counter(
+            template["employee_id"] for template in runtime.store.templates(company_id)
+        ) if runtime else Counter()
+
+    def employee_json(employee, user, counts=None):
         fields = [
             "id",
             "site_id",
@@ -187,15 +197,9 @@ def create_app(settings: Settings | None = None):
             "left_on",
         ]
         result = {key: getattr(employee, key) for key in fields}
-        runtime = app.state.vision
-        count = (
-            sum(
-                t["employee_id"] == employee.id
-                for t in runtime.store.templates(employee.company_id)
-            )
-            if runtime
-            else 0
-        )
+        if counts is None:
+            counts = enrollment_counts(employee.company_id)
+        count = counts[employee.id]
         result["enrollment_status"] = "enrolled" if count else "not_enrolled"
         result["face_sample_count"] = count
         if user.role in {"admin", "payroll"}:
@@ -264,6 +268,7 @@ def create_app(settings: Settings | None = None):
                 )
             ).all()
         }
+        counts = enrollment_counts(user.company_id)
         rows = []
         from .payroll import calendar_map, day_kind, employee_eligible
 
@@ -281,7 +286,7 @@ def create_app(settings: Settings | None = None):
             rows.append(
                 {
                     **row,
-                    "employee": employee_json(employee, user),
+                    "employee": employee_json(employee, user, counts),
                     "status": status,
                     "schedule_kind": schedule_kind,
                     "approval_stale": stale,
@@ -448,7 +453,8 @@ def create_app(settings: Settings | None = None):
             )
             .order_by(Employee.code)
         ).all()
-        return [employee_json(e, user) for e in rows]
+        counts = enrollment_counts(user.company_id)
+        return [employee_json(e, user, counts) for e in rows]
 
     @app.post("/api/v1/employees", status_code=201)
     def add_employee(body: EmployeeInput, user=Depends(current_user), db=Depends(db_dependency)):

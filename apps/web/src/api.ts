@@ -137,7 +137,24 @@ export async function api<T>(
       ...options.headers,
     },
   });
-  const data = await response.json().catch(() => ({}));
+  const data = await response.json().catch((error: unknown) => {
+    if (
+      options.signal &&
+      !options.signal.aborted &&
+      (!options.method || options.method === "GET") &&
+      response.ok &&
+      response.status !== 204
+    )
+      throw error;
+    return {};
+  });
+  if (options.signal?.aborted) {
+    throw new Error(
+      options.signal.reason === "read-timeout"
+        ? "Background request timed out; retrying on the next refresh"
+        : "Request cancelled",
+    );
+  }
   if (!response.ok) {
     const detail = Array.isArray(data.detail)
       ? data.detail.map((d: { msg: string }) => d.msg).join("; ")

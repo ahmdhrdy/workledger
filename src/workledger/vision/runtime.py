@@ -17,6 +17,7 @@ from workledger.models import Camera, Employee, Site, SourceEvent
 from .appearance import DailyGallery, clothing_colors, day_window
 from .background import BackgroundIO
 from .capture import Decoder
+from .diagnostics import LiveDiagnostics, RecognitionTrace
 from .door_service import DoorZoneService
 from .downloads import missing
 from .face_engine import MODEL_REVISION, model_identity
@@ -25,7 +26,9 @@ from .gallery_index import GalleryIndex
 from .inference import Inference
 from .presentation import detection_overlay, next_revision
 from .preview import PreviewTracker
+from .raw_frames import RawFrameDistributor
 from .store import LocalStore
+from .stream_logging import SummaryGate, stream_event
 from .tracking import Tracker, portal_ready
 from .zones import during_window, membership
 
@@ -47,6 +50,8 @@ RECOGNITION_COUNTERS = (
 class VisionRuntime:
     def __init__(self, settings, factory):
         self.settings, self.factory = settings, factory
+        self.stream_log_queue = None
+        self.stream_summary_gates = {}
         self.model_id = (
             model_identity(settings.model_dir)
             if (Path(settings.model_dir) / "adaface_ir50_ms1mv2.onnx").exists()
@@ -61,6 +66,11 @@ class VisionRuntime:
         self.gallery_errors = {}
         self.gallery_build_lock = threading.RLock()
         self.lock = threading.RLock()
+        # Control actions serialize, but neither raw publishing nor HTTP takes this lock.
+        self.camera_lifecycle_lock = threading.RLock()
+        # Registry lock protects only short reference lookups, never joins/model work.
+        self.raw_lock = threading.Lock()
+        self.raw_sources = {}
         self.model_lock = threading.Lock()
         self.model = None
         self.model_state = "not_loaded"
@@ -70,6 +80,7 @@ class VisionRuntime:
         self.preview_trackers = {}
         self.preview_frames = {}
         self.configs = {}
+        self.diagnostics = LiveDiagnostics(max_cameras=settings.max_active_cameras)
         self.processed, self.last_inference = {}, {}
         self.refresh_times = {}
         self.recognition_counts = {}
@@ -114,18 +125,24 @@ class VisionRuntime:
                 try:
                     doors = getattr(self, "doors", None)
                     # Same lock order as the frame route: preview then runtime.
+                    lock_began = time.perf_counter()
                     with preview.lock:
+                        lock_acquired = time.perf_counter()
                         with self.lock:
                             if self.preview_trackers.get(identifier) is not preview:
                                 continue
                             frame = self.latest_frame(identifier)
                             overlay = self.overlays.get(identifier)
+                            publisher = self.raw_source(identifier)
+                            geometry_ticket = publisher.geometry_ticket() if publisher is not None else None
                         if not frame or time.time() - frame["at"] > 2:
                             continue
                         result = preview.render(frame, overlay)
                         door_observations = preview.door_observations(
                             frame["at"], getattr(self.settings, "confirmation_frames", 3)
                         )
+                    lock_released = time.perf_counter()
+                    publish_began = time.perf_counter()
                     doors = getattr(self, "doors", None)
                     if doors is not None:
                         doors.observe(identifier, door_observations, frame["at"])
@@ -139,13 +156,57 @@ class VisionRuntime:
                                     door_observations,
                                 )
                             self.states.setdefault(identifier, {}).update(
+                                preview_performance={
+                                    **getattr(preview, "performance", {}),
+                                    "worker_lock_wait_ms": (lock_acquired-lock_began)*1000,
+                                    "worker_lock_hold_ms": (lock_released-lock_acquired)*1000,
+                                    "publication_ms": (time.perf_counter()-publish_began)*1000,
+                                    "previous_packet_age_ms": (time.time()-self.states.get(identifier, {}).get("preview_published_at", time.time()))*1000,
+                                },
+                                preview_published_at=time.time(),
                                 visual_tracking_at=frame["at"],
                                 visual_tracking_ms=result["tracking_ms"],
                                 visual_people=result["people"],
                                 people=result["people"],
                                 visual_tracking_error=False,
                             )
+                    source = self.raw_source(identifier)
+                    if source is not None:
+                        door_config = doors.config(identifier) if doors is not None else None
+                        geometry = {
+                            **((overlay or {}).get("geometry", {})),
+                            "door": door_config if door_config and door_config.get("active") else None,
+                            "anchors": [
+                                {"track_id": o["track_id"],
+                                 "point": o[(door_config or {}).get("anchor", "foot")],
+                                 "reliable": o["reliable"], "foot": o["foot"],
+                                 "torso": o["torso"], "adaptive": o.get("adaptive", o["torso"])}
+                                for o in door_observations
+                            ],
+                        }
+                        # Serialization takes place outside the raw slot lock. No attendance
+                        # decision is made here; doors.observe above remains authoritative.
+                        source.publish_geometry(frame, overlay, result, geometry, ticket=geometry_ticket)
+                    gate = self.stream_summary_gates.setdefault(
+                        ("preview", identifier),
+                        SummaryGate(getattr(self.settings, "stream_log_summary_seconds", 5.0)),
+                    )
+                    if gate.ready():
+                        stream_event(
+                            "preview", "worker_summary", camera_id=identifier,
+                            frame_age_ms=max(0, time.time()-frame["at"])*1000,
+                            duration_ms=result["tracking_ms"],
+                            lock_wait_ms=(lock_acquired-lock_began)*1000,
+                            lock_hold_ms=(lock_released-lock_acquired)*1000,
+                            decode_ms=preview.performance.get("jpeg_decode_ms"),
+                            resize_ms=preview.performance.get("resize_ms"),
+                            catchup_ms=preview.performance.get("catchup_ms"),
+                            catchup_frames=preview.performance.get("catchup_frames"),
+                            people_count=result["people"],
+                        )
                 except Exception as error:
+                    stream_event("preview", "worker_error", level="ERROR",
+                                 camera_id=identifier, error_type=type(error).__name__)
                     with self.lock:
                         if not self.states.get(identifier, {}).get("visual_tracking_error"):
                             logger.warning(
@@ -186,7 +247,28 @@ class VisionRuntime:
                 raise ValueError(self.model_message) from None
             return self.model
 
+    def raw_source(self, identifier):
+        """A short registry lookup; it never acquires runtime/preview/model locks."""
+        # Older embedded/test runtimes may supply frames without a live decoder.
+        if not hasattr(self, "raw_sources"):
+            return None
+        with self.raw_lock:
+            return self.raw_sources.get(identifier)
+
+    def raw_status(self, identifier):
+        source = self.raw_source(identifier)
+        if source is None:
+            return {"raw_worker_alive": False, "raw_frame_age_ms": None}
+        return source.status()
+
     def connect(self, identifier):
+        # Includes reconnect's disconnect+create sequence: no duplicate Decoder race.
+        with self.camera_lifecycle_lock:
+            if self.stop.is_set():
+                raise ValueError("Camera runtime is stopping")
+            return self._connect(identifier)
+
+    def _connect(self, identifier):
         config = self.store.camera(identifier)
         if not config or not config.get("path"):
             raise ValueError("Discover the camera stream or provide its RTSP path first")
@@ -208,7 +290,17 @@ class VisionRuntime:
         with self.lock:
             if len(self.workers) >= self.settings.max_active_cameras:
                 raise ValueError("Active camera limit reached; stop another camera first")
-            self.workers[identifier] = Decoder(config)
+            self.workers[identifier] = Decoder(
+                config, log_queue=self.stream_log_queue, camera_id=identifier,
+                log_level=getattr(self.settings, "stream_log_level", "INFO"),
+                summary_seconds=getattr(self.settings, "stream_log_summary_seconds", 5.0),
+            )
+            source = RawFrameDistributor(
+                self.workers[identifier], identifier,
+                getattr(self.settings, "stream_log_summary_seconds", 5.0),
+            )
+            with self.raw_lock:
+                self.raw_sources[identifier] = source
             self.configs[identifier] = config
             self.trackers[identifier] = Tracker(
                 confirmations=self.settings.confirmation_frames, settings=self.settings
@@ -228,6 +320,8 @@ class VisionRuntime:
             config["enabled"] = True
             self.store.put_camera(identifier, config)
             worker = self.workers[identifier]
+        # Only the distributor drains Decoder.poll(). Model/geometry workers read snapshots.
+        source.start()
         if getattr(self.settings, "camera_time_sync", True) and self.settings.mode != "test":
             threading.Thread(
                 target=self._sync_camera_clock,
@@ -256,10 +350,24 @@ class VisionRuntime:
         )
 
     def disconnect(self, identifier, disable=True):
+        with self.camera_lifecycle_lock:
+            return self._disconnect(identifier, disable)
+
+    def _disconnect(self, identifier, disable=True):
+        # Remove first so HTTP cannot acquire a stopped camera's publisher.
+        with self.raw_lock:
+            source = self.raw_sources.pop(identifier, None)
+        if source is not None:
+            source.close()  # Stop the queue consumer BEFORE Decoder closes the queue.
+        if getattr(self, "diagnostics", None) is not None:
+            self.diagnostics.reset(identifier)
         with self.lock:
             decoder = self.workers.pop(identifier, None)
+            shutdown_ms = None
             if decoder:
+                shutdown_began = time.perf_counter()
                 decoder.close()
+                shutdown_ms = (time.perf_counter()-shutdown_began)*1000
             self.states[identifier] = {"state": "stopped"}
             self.frames.pop(identifier, None)
             self.overlays.pop(identifier, None)
@@ -278,42 +386,57 @@ class VisionRuntime:
                     config["enabled"] = False
                     self.store.put_camera(identifier, config)
 
+        stream_event("runtime", "camera_disconnected",
+                     camera_id=identifier, duration_ms=shutdown_ms)
+        self.stream_summary_gates.pop(("preview", identifier), None)
+
     def shutdown(self):
-        self.stop.set()
-        self.thread.join(timeout=5)
-        self.door_thread.join(timeout=4)
+        # Serialize this transition with connect(): shutdown must not miss a
+        # decoder/distributor created concurrently with its final worker snapshot.
+        with self.camera_lifecycle_lock:
+            self.stop.set()
+        if getattr(self, "diagnostics", None) is not None:
+            self.diagnostics.close()
+        if self.thread.ident is not None:
+            self.thread.join(timeout=5)
+        if self.door_thread.ident is not None:
+            self.door_thread.join(timeout=4)
         self.doors.shutdown()
         self.io.shutdown()
         for identifier in list(self.workers):
             self.disconnect(identifier, disable=False)
 
     def latest_frame(self, identifier):
-        """Drain capture independently of inference; callers share the runtime lock."""
+        """Adapt the latest immutable raw snapshot to existing recognition consumers.
+
+        Keeping this adapter preserves original tracking/attendance inputs. It never
+        consumes the decoder queue; raw publication proceeds while this lock is busy.
+        """
+        source = self.raw_source(identifier)
+        captured, message = source.read() if source is not None else (None, None)
         with self.lock:
-            decoder = self.workers.get(identifier)
-            message = decoder.poll() if decoder is not None else None
             if message:
                 state = self.states.setdefault(identifier, {})
                 state.update(
                     state=message["state"],
                     message=message.get("message", "Stream receiving"),
                 )
-                if "jpeg" in message:
+                if captured is not None:
                     state.update(
-                        last_frame=message["at"],
+                        last_frame=captured.captured_at,
                         decoded_fps=message.get("decoded_fps", 0),
                         source_width=message.get("source_width"),
                         source_height=message.get("source_height"),
                         source_fps=message.get("source_fps"),
+                        capture_metrics=message.get("capture_metrics"),
                     )
-                    self.frames[identifier] = {
-                        "jpeg": message["jpeg"],
-                        "native_jpeg": message.get("native_jpeg") or message["jpeg"],
-                        "at": message["at"],
-                    }
+                    self.frames[identifier] = captured.as_frame()
             return self.frames.get(identifier)
 
     def state(self, identifier):
+        source = self.raw_source(identifier)
+        _, capture_state = source.read() if source is not None else (None, {})
+        distribution = source.status() if source is not None else {}
         with self.lock:
             result = dict(
                 self.states.get(
@@ -321,6 +444,10 @@ class VisionRuntime:
                     {"state": "not_configured" if not self.store.camera(identifier) else "stopped"},
                 )
             )
+            # Capture health must not look stale merely because recognition or
+            # geometry has not called latest_frame recently.
+            result.update(capture_state)
+            result["raw_distribution"] = distribution
             if result.get("state") == "online" and time.time() - result.get("last_frame", 0) > 8:
                 result["state"] = "stale"
             refreshes = self.refresh_times.get(identifier)
@@ -449,6 +576,9 @@ class VisionRuntime:
                             "revision": next_revision(),
                         }
                     self.preview_frames.pop(camera, None)
+                source = self.raw_source(camera)
+                if source is not None:
+                    source.invalidate_geometry()  # Respect explicit admin identity corrections.
 
     def queue_event(self, identifier, config, track, captured, jpeg=None, force_unknown=False):
         # Freeze only data consumed by write_event, never the mutable live track.
@@ -693,6 +823,16 @@ class VisionRuntime:
 
                     door_config = self.doors.config(identifier)
                     door_active = bool(door_config and door_config.get("active"))
+                    diagnostic_trace = None
+                    hub = getattr(self, "diagnostics", None)
+                    if full_refresh and hub is not None and hub.active(identifier):
+                        diagnostic_trace = RecognitionTrace(
+                            identifier,
+                            frame["at"],
+                            gallery_entry["version"],
+                            gallery_entry["model_id"],
+                            names,
+                        )
                     people = (
                         self.model.analyze(
                             image,
@@ -703,6 +843,7 @@ class VisionRuntime:
                             at=frame["at"],
                             role="entry" if door_active else config["role"],
                             matcher=gallery_entry["matcher"],
+                            **({"diagnostics": diagnostic_trace} if diagnostic_trace else {}),
                         )
                         if full_refresh
                         else []
@@ -1096,6 +1237,11 @@ class VisionRuntime:
                             recognized=sum(t.is_locked and t.association_reliable for t in tracks),
                             last_inference=frame["at"],
                         )
+                    if diagnostic_trace is not None:
+                        try:
+                            hub.publish(diagnostic_trace.finish(people, active_tracker, elapsed_ms))
+                        except Exception:
+                            logger.debug("Diagnostic observation discarded camera=%s", identifier)
                     # Reconsider due portal cameras after every inference, with
                     # oldest-first fairness among workplace cameras.
                     if full_refresh:

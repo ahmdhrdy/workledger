@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Activity,
@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import { api, post, clock, initials, minutes } from "./api";
 import BrandMark from "./BrandMark";
+import { ReadScheduler } from "./readScheduler";
 import LocalVision from "./LocalVision";
 import Team, { EmployeeDialog } from "./Team";
 import OfficeCalendar from "./OfficeCalendar";
@@ -340,7 +341,26 @@ export default function App() {
     [review, setReview] = useState<Attendance | null>(null),
     [busy, setBusy] = useState(false);
   const [agentToken, setAgentToken] = useState("");
-  const requestNumber = useRef(0);
+  const reads = useMemo(
+    () => new ReadScheduler((path, signal) => api(path, { signal })),
+    [workspace?.company.id, siteId, day, view],
+  );
+  const currentReads = useRef(reads);
+  currentReads.current = reads;
+  useEffect(() => reads.retain(), [reads]);
+  const workspaceLoad = useRef<{
+    scope: ReadScheduler;
+    promise: Promise<void>;
+    followup?: Promise<void>;
+  } | null>(null);
+  const previousSite = useRef("");
+  useEffect(() => {
+    const scope = `${workspace?.company.id || ""}:${siteId}`;
+    if (previousSite.current !== scope) {
+      previousSite.current = scope;
+      setData(emptyData);
+    }
+  }, [workspace?.company.id, siteId]);
   const attendanceRequest = useRef(0);
   const [liveError, setLiveError] = useState("");
   async function initialize() {
@@ -372,69 +392,77 @@ export default function App() {
     const id = setTimeout(() => setToast(""), 5000);
     return () => clearTimeout(id);
   }, [toast]);
-  async function load() {
-    if (!siteId || !day || !workspace) return;
-    const number = ++requestNumber.current;
-    const attendanceNumber = ++attendanceRequest.current;
-    setLoading(true);
-    setError("");
-    const q = `site_id=${encodeURIComponent(siteId)}`,
-      dq = `${q}&day=${day}`;
+  async function refreshWorkspace(force = false): Promise<void> {
+    if (!siteId || !day || !workspace || reads.closed) return;
+    const pending = workspaceLoad.current;
+    if (pending?.scope === reads) {
+      if (!force) return pending.promise;
+      pending.followup ??= pending.promise.then(async () => {
+        if (currentReads.current === reads && !reads.closed)
+          await refreshWorkspace(false);
+      });
+      return pending.followup;
+    }
+    const scope = reads;
+    const valid = () => currentReads.current === scope && !scope.closed;
+    const task = async () => {
+      setLoading(true);
+      setError("");
+      const q = `site_id=${encodeURIComponent(siteId)}`;
+      async function resource<K extends keyof Data>(key: K, path: string) {
+        try {
+          const value = await scope.get<Data[K]>(path);
+          if (valid()) setData((previous) => ({ ...previous, [key]: value }));
+        } catch (err) {
+          if (valid()) setError((err as Error).message);
+        }
+      }
+      const tasks: Promise<void>[] = [resource("employees", `/employees?${q}`)];
+      if (view === "Overview" || view === "Settings")
+        tasks.push(resource("cameras", `/cameras?${q}`));
+      if (
+        view === "Payroll" &&
+        ["admin", "payroll"].includes(workspace.user.role)
+      )
+        tasks.push(resource("runs", `/payroll/runs?${q}`));
+      if (view === "Settings" && workspace.user.role === "admin")
+        tasks.push(
+          resource("audit", "/audit"),
+          resource("agents", `/agents?${q}`),
+        );
+      await Promise.all(tasks);
+      if (valid()) setLoading(false);
+    };
+    const promise = task();
+    workspaceLoad.current = { scope, promise };
     try {
-      const [attendance, employees, cameras, events, runs, audit, agents] =
-        await Promise.all([
-          api<{ rows: Attendance[]; unknown_events: number }>(
-            `/attendance?${dq}`,
-          ),
-          api<Employee[]>(`/employees?${q}`),
-          api<Camera[]>(`/cameras?${q}`),
-          api<Event[]>(`/events?${dq}`),
-          ["admin", "payroll"].includes(workspace.user.role)
-            ? api<Run[]>(`/payroll/runs?${q}`)
-            : Promise.resolve([]),
-          workspace.user.role === "admin"
-            ? api<Audit[]>("/audit")
-            : Promise.resolve([]),
-          workspace.user.role === "admin"
-            ? api<Agent[]>(`/agents?${q}`)
-            : Promise.resolve([]),
-        ]);
-      if (number === requestNumber.current)
-        setData((previous) => ({
-          rows:
-            attendanceNumber === attendanceRequest.current
-              ? attendance.rows
-              : previous.rows,
-          unknown:
-            attendanceNumber === attendanceRequest.current
-              ? attendance.unknown_events
-              : previous.unknown,
-          employees,
-          cameras,
-          events:
-            attendanceNumber === attendanceRequest.current
-              ? events
-              : previous.events,
-          runs,
-          audit,
-          agents,
-        }));
-    } catch (err) {
-      if (number === requestNumber.current) setError((err as Error).message);
+      await promise;
     } finally {
-      if (number === requestNumber.current) setLoading(false);
+      if (workspaceLoad.current?.promise === promise)
+        workspaceLoad.current = null;
     }
   }
+  async function load() {
+    await refreshWorkspace(true);
+  }
   useEffect(() => {
-    void load();
-  }, [siteId, day, workspace]);
+    void refreshWorkspace(false);
+  }, [reads]);
   useEffect(() => {
     if (!workspace || !siteId || !day || modal || review || busy) return;
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 10000);
-    return () => clearInterval(timer);
-  }, [siteId, day, workspace, modal, review, busy]);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function tick() {
+      if (cancelled) return;
+      if (!document.hidden) await refreshWorkspace(false);
+      if (!cancelled) timer = setTimeout(tick, 10000);
+    }
+    timer = setTimeout(tick, 10000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [reads, modal, review, busy]);
   useEffect(() => {
     if (!workspace || !siteId || !["admin", "hr"].includes(workspace.user.role))
       return;
@@ -447,7 +475,13 @@ export default function App() {
   }, [workspace, siteId]);
   // Attendance reads are independent of the slower workspace/approval requests.
   useEffect(() => {
-    if (!workspace || !siteId || !day) return;
+    if (
+      !workspace ||
+      !siteId ||
+      !day ||
+      !["Overview", "Attendance", "Review inbox"].includes(view)
+    )
+      return;
     let cancelled = false,
       active = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -463,15 +497,19 @@ export default function App() {
       const number = ++attendanceRequest.current;
       try {
         const [attendanceResult, eventsResult] = await Promise.allSettled([
-          api<{ rows: Attendance[]; unknown_events: number }>(
+          reads.get<{ rows: Attendance[]; unknown_events: number }>(
             `/attendance?${scope}`,
           ),
-          api<Event[]>(`/events?${scope}`),
+          reads.get<Event[]>(`/events?${scope}`),
         ]);
         if (attendanceResult.status === "rejected")
           throw attendanceResult.reason;
         const attendance = attendanceResult.value;
-        if (!cancelled && number === attendanceRequest.current) {
+        if (
+          !cancelled &&
+          currentReads.current === reads &&
+          number === attendanceRequest.current
+        ) {
           setData((previous) => ({
             ...previous,
             rows: attendance.rows,
@@ -484,7 +522,7 @@ export default function App() {
           setLiveError("");
         }
       } catch (error) {
-        if (!cancelled)
+        if (!cancelled && currentReads.current === reads)
           setLiveError(
             `Live attendance refresh failed: ${(error as Error).message}`,
           );
@@ -505,7 +543,7 @@ export default function App() {
       window.removeEventListener("focus", refresh);
       window.removeEventListener("workledger:door-events", refresh);
     };
-  }, [workspace, siteId, day]);
+  }, [workspace, siteId, day, view, reads]);
   async function mutate(action: () => Promise<unknown>, message: string) {
     setBusy(true);
     try {
@@ -550,7 +588,8 @@ export default function App() {
     setSigningOut(true);
     try {
       await post("/auth/logout", {});
-      ++requestNumber.current;
+      reads.dispose();
+      ++attendanceRequest.current;
       setModal(null);
       setReview(null);
       setCorrection(null);

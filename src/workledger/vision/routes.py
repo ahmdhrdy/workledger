@@ -1,5 +1,4 @@
 import base64
-import json
 import threading
 import time
 from collections import defaultdict
@@ -23,7 +22,8 @@ from . import downloads
 from .enrollment import sample_metadata as enrollment_metadata
 from .onvif import discover, rtsp_url, validate_host
 from .presence import summarize
-from .preview import PreviewTracker
+from .raw_frames import preview_delivery
+from .stream_logging import stream_event
 from .zones import validate_polygon
 
 
@@ -113,6 +113,8 @@ class Zones(Strict):
     zones: list[Zone] = Field(max_length=64)
 
 
+
+
 def register(app, factory, current_user, site_for, employee_for, audit, settings):
     def db_dependency():
         with factory() as db:
@@ -157,6 +159,10 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
     from .door_routes import register_door_routes
 
     register_door_routes(app, local, current_user, db_dependency, camera_for, site_for, audit)
+
+    from .diagnostic_routes import register_diagnostic_routes
+
+    register_diagnostic_routes(app, local, current_user, db_dependency, camera_for, settings)
 
     @app.get("/api/v1/local/status")
     def status(runtime=Depends(local), user=Depends(current_user)):
@@ -391,92 +397,39 @@ def register(app, factory, current_user, site_for, employee_for, audit, settings
     ):
         camera = camera_for(db, user, identifier)
         selected_site = site_for(db, user, camera.site_id)
-        with runtime.lock:
-            preview = runtime.preview_trackers.get(identifier)
-            if preview is None:
-                preview = PreviewTracker(
-                    min_hits=settings.preview_min_hits,
-                    tracking_width=settings.preview_tracking_width,
-                    detector_ttl=settings.preview_detector_ttl,
-                    visual_grace=settings.preview_visual_grace,
-                )
-                runtime.preview_trackers[identifier] = preview
-        # A running preview worker publishes an immutable frame/geometry pair.
-        # HTTP never waits for optical flow or replay of delayed detections.
-        worker_running = runtime.door_thread.is_alive()
-        with runtime.lock:
-            packet = runtime.preview_frames.get(identifier) if worker_running and not raw else None
-            door_config = runtime.doors.config(identifier)
-        observations = []
-        if packet is not None:
-            frame, overlay, result, observations = packet
-        elif raw or worker_running:
-            frame = runtime.latest_frame(identifier)
-            overlay = None
-            result = {"labels": [], "people": 0, "analysis_age_ms": -1, "tracking_ms": 0}
-        else:
-            # Test/embedded runtimes that have not started their worker.
-            with preview.lock:
-                frame = runtime.latest_frame(identifier)
-                with runtime.lock:
-                    overlay = runtime.overlays.get(identifier)
-                if not frame or time.time() - frame["at"] > 8:
-                    raise HTTPException(503, "No recent camera frame")
-                result = preview.render(frame, overlay)
-                observations = preview.door_observations(frame["at"], settings.confirmation_frames)
-        if not frame or time.time() - frame["at"] > 8:
-            raise HTTPException(503, "No recent camera frame")
-        content, timestamp = frame["jpeg"], frame["at"]
-        frame_key = f"{timestamp}:{(overlay or {}).get('revision', 0)}"
-        if not raw and after == frame_key:
-            return Response(status_code=204, headers={"Cache-Control": "no-store"})
-        return Response(
-            content,
-            media_type="image/jpeg",
-            headers={
-                "X-Captured-At": str(timestamp),
-                "X-Server-Time": datetime.now(UTC).isoformat(),
-                "X-Site-Timezone": selected_site.timezone,
-                "X-Preview-Revision": frame_key,
-                "X-People-Count": str(result["people"]),
-                "X-Analysis-Age-Ms": str(result["analysis_age_ms"]),
-                "X-Preview-Tracking-Ms": str(result["tracking_ms"]),
-                "X-Frame-Age-Ms": str(round(max(0, time.time() - timestamp) * 1000)),
-                "Cache-Control": "no-store",
-                "X-Workledger-Geometry": base64.b64encode(
-                    json.dumps(
-                        (
-                            {
-                                **(overlay.get("geometry", {}) if overlay else {}),
-                                "door": door_config
-                                if door_config and door_config.get("active")
-                                else None,
-                                "anchors": [
-                                    {
-                                        "track_id": o["track_id"],
-                                        "point": o[(door_config or {}).get("anchor", "foot")],
-                                        "reliable": o["reliable"],
-                                        "foot": o["foot"],
-                                        "torso": o["torso"],
-                                        "adaptive": o.get("adaptive", o["torso"]),
-                                    }
-                                    for o in observations
-                                ]
-                                if not raw
-                                else [],
-                            }
-                            if not raw
-                            else {}
-                        ),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ).encode()
-                ).decode(),
-                "X-Workledger-Labels": base64.b64encode(
-                    json.dumps(result["labels"], ensure_ascii=False, separators=(",", ":")).encode()
-                ).decode(),
-            },
+        request_began = time.perf_counter()
+        response_source = "unselected"
+
+        def response_event(status, frame_at=None, revision=None):
+            stream_event(
+                "preview_api", "frame_response", level="DEBUG",
+                camera_id=identifier, status=status, source=response_source,
+                revision=revision,
+                frame_age_ms=max(0, time.time()-frame_at)*1000 if frame_at else None,
+                duration_ms=(time.perf_counter()-request_began)*1000,
+            )
+        # Only read the raw distributor and immutable metadata. In particular this
+        # route never takes runtime.lock/preview.lock or runs optical flow/models.
+        source = runtime.raw_source(identifier)
+        captured, geometry = source.view() if source is not None else (None, None)
+        delivery = preview_delivery(
+            captured, geometry, raw=raw, geometry_grace=settings.preview_visual_grace,
         )
+        response_source = "raw_distributor"
+        if delivery is None:
+            response_event(503)
+            raise HTTPException(503, "No recent camera frame")
+        content, headers = delivery
+        headers.update({
+            "X-Server-Time": datetime.now(UTC).isoformat(),
+            "X-Site-Timezone": selected_site.timezone,
+        })
+        frame_key = headers["X-Preview-Revision"]
+        if not raw and after == frame_key:
+            response_event(204, captured.captured_at, frame_key)
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        response_event(200, captured.captured_at, frame_key)
+        return Response(content, media_type="image/jpeg", headers=headers)
 
     @app.delete("/api/v1/local/cameras/{identifier}")
     def archive_camera(

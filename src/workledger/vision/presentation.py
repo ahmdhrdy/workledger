@@ -2,7 +2,9 @@
 
 import threading
 import time
+from functools import wraps
 
+from .stream_logging import stream_event
 from .tracking import iou
 
 _revision = 0
@@ -17,6 +19,24 @@ def next_revision():
         return _revision
 
 
+def measure_overlay(function):
+    @wraps(function)
+    def measured(frame, people, tracker, names, stage):
+        began = time.perf_counter()
+        try:
+            result = function(frame, people, tracker, names, stage)
+        except Exception as error:
+            stream_event("presentation", "overlay_error", level="ERROR",
+                         error_type=type(error).__name__)
+            raise
+        stream_event("presentation", "overlay_built", level="DEBUG",
+                     duration_ms=(time.perf_counter()-began)*1000,
+                     people_count=len(people), label_count=len(result["labels"]))
+        return result
+    return measured
+
+
+@measure_overlay
 def detection_overlay(frame, people, tracker, names, stage):
     h, w = frame["shape"][:2]
     labels = []

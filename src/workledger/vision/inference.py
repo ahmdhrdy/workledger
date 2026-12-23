@@ -230,12 +230,19 @@ class Inference:
         matcher=None,
         association_hints=None,
         on_progress=None,
+        diagnostics=None,
     ):
         with self.lock:
             began = time.perf_counter()
             people = self._people(frame)
             body_done = time.perf_counter()
-            detected = self.engine.detect_faces(frame)
+            detected = (
+                diagnostics.call("face_detection", self.engine.detect_faces, frame)
+                if diagnostics
+                else self.engine.detect_faces(frame)
+            )
+            if diagnostics:
+                diagnostics.detections(detected)
             guard = getattr(tracker, "face_proposal_guard", None) if tracker else None
             if guard is None:
                 guard = FaceProposalGuard(self.settings.live_detection_threshold)
@@ -267,6 +274,8 @@ class Inference:
                     frame=frame,
                     locked=known,
                 )
+                if diagnostics:
+                    diagnostics.proposal(box, accepted, reason)
                 if accepted:
                     valid.append((box, confidence, kps))
                 else:
@@ -363,6 +372,8 @@ class Inference:
             for person in people:
                 if "face_box" not in person:
                     continue
+                if diagnostics:
+                    diagnostics.face(person)
                 track = tracker.tracks.get(person.get("_track_id")) if tracker else None
                 if track is not None and track.is_locked:
                     reliable = (
@@ -382,11 +393,18 @@ class Inference:
                     skipped += 1
                     continue
                 try:
-                    aligned, quality = self.engine.preprocess_and_align(
+                    quality_args = (
                         frame,
                         person["face_box"],
                         person["face_kps"],
                         self.settings.face_min_pixels,
+                    )
+                    aligned, quality = (
+                        diagnostics.call(
+                            "alignment", self.engine.preprocess_and_align, *quality_args
+                        )
+                        if diagnostics
+                        else self.engine.preprocess_and_align(*quality_args)
                     )
                 except ValueError as error:
                     self._reject(error, person["face_box"], person["detection_score"], counts, None)
@@ -417,13 +435,26 @@ class Inference:
                     continue
                 # Any quality-qualified angle may verify the same locked identity.
                 # Switching identities still requires sustained strong frontal evidence.
-                vector = self.engine.get_embedding(aligned)
+                vector = (
+                    diagnostics.call("adaface", self.engine.get_embedding, aligned)
+                    if diagnostics
+                    else self.engine.get_embedding(aligned)
+                )
                 match_pose = (
                     min(quality["yaw_ratio"], 0.49)
                     if abs(quality.get("nose_offset", 0)) > 0.45
                     else quality["yaw_ratio"]
                 )
-                if person.get("masked") is True:
+                if diagnostics:
+                    identity, score, gap = diagnostics.call(
+                        "matching",
+                        matcher.match,
+                        vector,
+                        match_pose,
+                        masked=person.get("masked") is True,
+                        on_diagnostic=diagnostics.matched,
+                    )
+                elif person.get("masked") is True:
                     identity, score, gap = matcher.match(vector, match_pose, masked=True)
                 else:
                     identity, score, gap = matcher.match(vector, match_pose)

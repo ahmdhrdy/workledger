@@ -22,6 +22,18 @@ class Settings(BaseSettings):
     local_ai: bool = True
     camera_time_sync: bool = True
     local_data_dir: str = ".local/vision"
+
+    stream_diagnostics: bool = False
+    stream_log_level: Literal["INFO", "DEBUG"] = "INFO"
+    stream_log_summary_seconds: float = Field(default=5.0, ge=1.0, le=60.0)
+    stream_log_queue_size: int = Field(default=512, ge=32, le=4096)
+    stream_log_max_bytes: int = Field(
+    default=5 * 1024 * 1024,
+    ge=64 * 1024,
+    le=50 * 1024 * 1024,
+    )
+    stream_log_backups: int = Field(default=3, ge=1, le=10)
+
     model_dir: str = ".local/models"
     inference_threads: int = Field(
         default_factory=lambda: min(4, max(1, (os.cpu_count() or 2) // 2))

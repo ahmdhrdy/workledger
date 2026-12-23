@@ -818,6 +818,49 @@
   max-width: 740px;
 }
 
+.vision-dialog.vision-dialog-diagnostics { max-width: 1480px; width: calc(100vw - 48px); }
+.live-diagnostics-layout { display: grid; grid-template-columns: minmax(0, 700px) minmax(360px, 1fr); align-items: start; }
+.live-diagnostics-layout > .modal-form { min-width: 0; }
+.recognition-diagnostics { padding: 24px; border-left: 1px solid #dde5df; max-height: 80vh; overflow: auto; min-width: 0; font-size: 12px; color: #304c3d; }
+.diagnostic-heading { display: flex; gap: 12px; align-items: start; justify-content: space-between; }
+.diagnostic-heading h3 { display: flex; gap: 7px; align-items: center; margin: 0; font-size: 16px; }
+.diagnostic-heading p { margin: 6px 0 16px; color: #718579; }
+.diagnostic-heading .button { white-space: nowrap; padding: 8px 12px; min-height: 36px; font-size: 11px; }
+.recognition-diagnostics section { border-top: 1px solid #e5ebe6; padding-top: 12px; margin-top: 16px; }
+.recognition-diagnostics h4 { margin: 0 0 12px; font-size: 13px; }
+.diagnostic-freshness { background: #e8f6ef; border-radius: 6px; padding: 9px 10px; color: #086045; }
+.diagnostic-freshness.is-stale, .diagnostic-warning { color: #8a5918; background: #fff5df; padding: 8px; border-radius: 5px; }
+.diagnostic-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0; }
+.diagnostic-metrics > div { padding: 9px; background: #f4f7f3; border-radius: 6px; }
+.diagnostic-metrics dt { color: #6a7e70; font-size: 10px; }
+.diagnostic-metrics dd { margin: 4px 0 0; font-weight: 650; font-size: 14px; }
+.recognition-diagnostics .fineprint { font-size: 10px; line-height: 1.6; margin-bottom: 0; }
+.diagnostic-face { padding: 12px; border: 1px solid #dde5df; border-radius: 7px; margin: 10px 0; }
+.diagnostic-face p { margin: 6px 0; overflow-wrap: anywhere; }
+.diagnostic-face h5 { font-size: 12px; margin: 12px 0 5px; }
+.diagnostic-table-wrap { max-width: 100%; overflow-x: auto; }
+.recognition-diagnostics table { width: 100%; border-collapse: collapse; font-size: 10px; }
+.recognition-diagnostics th, .recognition-diagnostics td { padding: 8px; text-align: left; border-bottom: 1px solid #e5ebe6; }
+.recognition-diagnostics td small { display: block; color: #718579; }
+.diagnostic-filters { display: grid; grid-template-columns: 1fr 80px 1fr; gap: 8px; }
+.diagnostic-filters label { display: grid; gap: 4px; font-size: 10px; }
+.diagnostic-filters input, .diagnostic-filters select { width: 100%; min-width: 0; padding: 7px; border: 1px solid #d8e1d9; border-radius: 4px; background: white; }
+.diagnostic-timeline { list-style: none; margin: 12px 0; padding: 0; max-height: 260px; overflow: auto; }
+.diagnostic-timeline li { padding: 8px 0; border-bottom: 1px solid #ecf0eb; }
+.diagnostic-timeline time { color: #718579; margin-right: 7px; }
+.diagnostic-timeline span, .diagnostic-timeline small { display: block; color: #718579; margin-top: 4px; overflow-wrap: anywhere; }
+.diagnostic-provenance { border-top: 1px solid #e5ebe6; padding-top: 12px; margin-top: 16px; font-size: 10px; overflow-wrap: anywhere; color: #718579; }
+@media (max-width: 1050px) {
+  .live-diagnostics-layout { grid-template-columns: minmax(0, 1fr); }
+  .recognition-diagnostics { border-left: 0; border-top: 1px solid #dde5df; max-height: none; }
+  .vision-dialog-diagnostics { max-height: 90vh; overflow-y: auto; }
+  .live-diagnostics-layout > .modal-form { max-height: none; overflow: visible; }
+}
+@media (max-width: 520px) {
+  .diagnostic-heading { flex-wrap: wrap; }
+  .diagnostic-filters { grid-template-columns: 1fr; }
+}
+
 .vision-dialog .modal-form {
   max-height: 80vh;
 

@@ -41,7 +41,7 @@ class PgVectorMatcher:
                 )
             db.commit()
 
-    def match(self, embedding, yaw_ratio, masked=False):
+    def match(self, embedding, yaw_ratio, masked=False, on_diagnostic=None):
         vector = np.asarray(embedding, np.float32).reshape(-1)
         norm = np.linalg.norm(vector)
         if vector.shape != (512,) or not np.isfinite(vector).all() or norm < 1e-8:
@@ -74,4 +74,15 @@ class PgVectorMatcher:
         )
         if masked:
             threshold, margin = self.local.masked_threshold, 0.06
-        return (str(employee) if best >= threshold and gap >= margin else None), best, gap
+        decision = (str(employee) if best >= threshold and gap >= margin else None), best, gap
+        if on_diagnostic is not None:
+            from .diagnostics import match_diagnostic
+
+            match_diagnostic(
+                on_diagnostic,
+                [(float(score), str(employee)) for employee, score in scores],
+                decision,
+                threshold,
+                margin,
+            )
+        return decision

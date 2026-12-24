@@ -4,6 +4,7 @@ declare const process: { env: Record<string, string | undefined> };
 export default defineConfig({
   plugins: [react()],
   server: {
+    host: true,
     port: 5173,
     strictPort: true,
     proxy: {
